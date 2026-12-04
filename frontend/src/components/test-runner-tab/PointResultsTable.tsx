@@ -1,6 +1,8 @@
 import { useState } from 'react'
 import { ArrowDown, ArrowUp, ArrowUpDown, Check, Minus, X } from 'lucide-react'
 import type { PicsProfile } from '@/api/generated'
+import { NativeSelect } from '@/components/ui/native-select'
+import type { Scenario } from './scenarios'
 import {
   buildPointResults,
   POINT_CHECKS,
@@ -13,6 +15,7 @@ import styles from './PointResultsTable.module.css'
 type PointResultsTableProps = {
   profile: PicsProfile
   results: Record<string, ConformanceTestResult>
+  scenarios?: Pick<Scenario, 'id' | 'name'>[]
 }
 
 type CheckColumn = (typeof POINT_CHECKS)[number]['check']
@@ -47,12 +50,30 @@ function statusRank(row: PointResultRow): number {
 export default function PointResultsTable({
   profile,
   results,
+  scenarios = [],
 }: PointResultsTableProps) {
+  const [selectedScenario, setSelectedScenario] = useState('')
   const [sort, setSort] = useState<{
     column: SortColumn
     direction: 'ascending' | 'descending'
   }>({ column: 'status', direction: 'ascending' })
-  const rows = buildPointResults(profile, results)
+  const entries = Object.entries(results)
+  const scenarioIds = [
+    ...new Set(entries.map(([, result]) => result.scenario_id)),
+  ]
+  const scenarioOptions = scenarioIds.map((id) => ({
+    value: id,
+    label: scenarios.find((scenario) => scenario.id === id)?.name ?? id,
+  }))
+  const scenarioId = scenarioIds.includes(selectedScenario)
+    ? selectedScenario
+    : (scenarioIds[0] ?? '')
+  const rows = buildPointResults(
+    profile,
+    Object.fromEntries(
+      entries.filter(([, result]) => result.scenario_id === scenarioId),
+    ),
+  )
 
   if (sort) {
     const compareText = (first: string, second: string) =>
@@ -117,9 +138,24 @@ export default function PointResultsTable({
 
   return (
     <section className={styles.results} aria-labelledby="point-results-title">
-      <h2 id="point-results-title" className={styles.title}>
-        Point Results
-      </h2>
+      <div className={styles.header}>
+        <h2 id="point-results-title" className={styles.title}>
+          Point Results
+        </h2>
+        <NativeSelect
+          label="Scenario"
+          size="xs"
+          className="min-w-0 max-w-full flex-row items-center gap-2 [&>select]:w-auto [&>select]:min-w-0"
+          value={scenarioId}
+          onChange={(event) => setSelectedScenario(event.target.value)}
+          data={
+            scenarioOptions.length > 0
+              ? scenarioOptions
+              : [{ value: '', label: 'No scenario results yet' }]
+          }
+          disabled={scenarioOptions.length === 0}
+        />
+      </div>
       <div className={styles.scrollArea} tabIndex={0}>
         <table className={styles.table}>
           <thead>

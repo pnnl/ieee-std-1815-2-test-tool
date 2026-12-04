@@ -1039,8 +1039,27 @@ describe('point results', () => {
     expect(indices()).toEqual(['BI1', 'BI2', 'AI12', 'BI3'])
   })
 
-  it('updates profile rows from conformance events and retains unknown checks', async () => {
+  it('shows only the selected scenario’s point results as events arrive', async () => {
+    vi.mocked(fetchScenarios).mockResolvedValueOnce([
+      {
+        id: 'sc-001',
+        name: 'Scenario One',
+        description: '',
+        expected_tests: [],
+      },
+      {
+        id: 'sc-002',
+        name: 'Scenario Two',
+        description: '',
+        expected_tests: [],
+      },
+    ])
     const eventSource = await renderWithLogs([])
+    const selector = within(
+      screen.getByRole('region', { name: 'Point Results' }),
+    ).getByRole('combobox', { name: 'Scenario' })
+    expect(selector).toBeDisabled()
+    expect(selector).toHaveDisplayValue('No scenario results yet')
     expect(screen.getByRole('rowheader', { name: 'AI12' })).toBeInTheDocument()
     expect(
       screen.getByRole('cell', {
@@ -1097,13 +1116,30 @@ describe('point results', () => {
         },
       ])
     })
+    expect(selector).toBeEnabled()
+    expect(selector).toHaveDisplayValue('Scenario One')
     expect(
       screen.getByRole('cell', {
-        name: 'AI12, Within profile range: Failed. AI12 is within range. AI12 is out of range',
+        name: 'AI12, Within profile range: Passed. AI12 is within range',
+      }),
+    ).toBeInTheDocument()
+
+    fireEvent.change(selector, { target: { value: 'sc-002' } })
+    expect(selector).toHaveDisplayValue('Scenario Two')
+    expect(
+      screen.getByRole('cell', {
+        name: 'AI12, Within profile range: Failed. AI12 is out of range',
+      }),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByRole('cell', {
+        name: 'AI12, Received from outstation: No information',
       }),
     ).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: /clear logs/i }))
+    expect(selector).toHaveDisplayValue('Scenario Two')
+    fireEvent.change(selector, { target: { value: 'sc-001' } })
     expect(
       screen.getByRole('cell', {
         name: 'AI12, Received from outstation: Failed. AI12 has not been received',

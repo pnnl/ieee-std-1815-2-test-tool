@@ -591,7 +591,12 @@ function TestRunnerTab({
         <Panel id="test-runner-logs" minSize="250px">
           <div className={styles.testRunnerLogs}>
             {deviceUnderTest === 'outstation' && (
-              <PointResultsTable profile={profileData} results={testResults} />
+              <PointResultsTable
+                key={jobId}
+                profile={profileData}
+                results={testResults}
+                scenarios={scenarios}
+              />
             )}
             <div className={styles.logControls}>
               <div className={styles.logFilterGroup}>
