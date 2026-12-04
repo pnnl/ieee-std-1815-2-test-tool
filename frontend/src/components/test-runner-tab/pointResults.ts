@@ -32,6 +32,16 @@ export type PointResultRow = {
   scheduleReadbackApplicable: boolean
 }
 
+const POINT_INDEX_PATTERN = /^(AI|AO|BI|BO)(0|[1-9]\d*)$/
+const MAX_DNP3_POINT_INDEX = 65_535 // Point indices are unsigned 16-bit integers.
+
+function isValidPointIndex(index: string): boolean {
+  return (
+    POINT_INDEX_PATTERN.test(index) &&
+    Number(index.slice(2)) <= MAX_DNP3_POINT_INDEX
+  )
+}
+
 export function buildPointResults(
   profile: PicsProfile,
   results: Record<string, ConformanceTestResult>,
@@ -145,12 +155,7 @@ export function buildPointResults(
       let row = rows.get(comment.index)
       if (!row) {
         const index = comment.index
-        if (
-          !/^(AI|AO|BI|BO)(0|[1-9]\d*)$/.test(index) ||
-          Number(index.slice(2)) > 0xffff
-        ) {
-          continue
-        }
+        if (!isValidPointIndex(index)) continue
         row = commentRows.get(index)
         if (!row) {
           row = {

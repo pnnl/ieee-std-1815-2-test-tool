@@ -170,37 +170,43 @@ fn pending_ao_writes(
 // BO sync from BI state
 // ---------------------------------------------------------------------------
 
-/// For every BI in the profile that is currently `false` (or not yet received),
-/// send a LATCH_ON command to its paired BO to drive the outstation to the expected state.
+/// Exercise each paired BO at least once per scenario, even if its BI is already `true`.
+/// After a successful write, use the BI to decide whether a corrective write is needed.
 async fn write_bo_to_outstation(state: &ControlStationState, association: &AssociationHandle) {
     let profile_index = {
         let guard = state.profile_index.read().unwrap();
         Arc::clone(&guard)
     };
 
-    let bo_writes: Vec<u16> = {
+    let bo_writes = {
         let latest = state.latest_transmission_values.read().unwrap();
-
-        profile_index
-            .bi_points
-            .keys()
-            .filter_map(|&bi_index| {
-                let bo_index = profile_index.bi_to_bo.get(&bi_index)?;
-
-                let key = format!("binary_input:{bi_index}");
-                let is_true = latest
-                    .get(&key)
-                    .and_then(|v| v["value"].as_bool())
-                    .unwrap_or(false);
-
-                if is_true { None } else { Some(*bo_index) }
-            })
-            .collect()
+        let sent_bo_indices = state.sent_bo_indices.read().unwrap();
+        pending_bo_writes(&profile_index, &latest, &sent_bo_indices)
     };
 
     for bo_index in bo_writes {
         write_bo(state, association, bo_index).await;
     }
+}
+
+fn pending_bo_writes(
+    profile_index: &ProfileIndex,
+    latest: &HashMap<String, serde_json::Value>,
+    sent_bo_indices: &HashSet<u16>,
+) -> Vec<u16> {
+    profile_index
+        .bi_points
+        .keys()
+        .filter_map(|&bi_index| {
+            let &bo_index = profile_index.bi_to_bo.get(&bi_index)?;
+            let is_true = latest
+                .get(&format!("binary_input:{bi_index}"))
+                .and_then(|v| v["value"].as_bool())
+                .unwrap_or(false);
+
+            (!sent_bo_indices.contains(&bo_index) || !is_true).then_some(bo_index)
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -527,6 +533,32 @@ mod tests {
         let repeated = pending_ao_writes(&index, &HashMap::new(), &sent);
         assert!(!repeated.iter().any(|(ao_index, _)| *ao_index == 3));
         assert!(!repeated.iter().any(|(ao_index, _)| *ao_index == 257));
+    }
+
+    #[test]
+    fn paired_bo_is_written_once_even_when_bi_is_already_true() {
+        let profile = PicsProfile::load_full_profile();
+        let index = ProfileIndex::from_profile(&profile);
+        let (&bi_index, &bo_index) = index
+            .bi_to_bo
+            .iter()
+            .find(|(bi_index, _)| index.bi_points.contains_key(*bi_index))
+            .expect("the full profile has a configured BO/BI pair");
+        let latest = |value| {
+            HashMap::from([(
+                format!("binary_input:{bi_index}"),
+                serde_json::json!({ "value": value }),
+            )])
+        };
+        let mut sent = HashSet::new();
+
+        assert!(pending_bo_writes(&index, &latest(true), &sent).contains(&bo_index));
+        sent.insert(bo_index);
+        assert!(!pending_bo_writes(&index, &latest(true), &sent).contains(&bo_index));
+        assert!(pending_bo_writes(&index, &latest(false), &sent).contains(&bo_index));
+        assert!(pending_bo_writes(&index, &HashMap::new(), &sent).contains(&bo_index));
+        sent.clear(); // A new scenario resets write tracking.
+        assert!(pending_bo_writes(&index, &latest(true), &sent).contains(&bo_index));
     }
 
     #[test]
