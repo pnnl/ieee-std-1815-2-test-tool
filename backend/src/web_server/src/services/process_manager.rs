@@ -64,6 +64,14 @@ pub fn normalize_conformance_payload(payload: &mut serde_json::Value) {
 /// `normalize_conformance_payload` must be called before this so `"passed"` is present.
 fn format_conformance_log(payload: &serde_json::Value, should_pass: Option<bool>) -> String {
     let test = payload.get("test").and_then(|v| v.as_str()).unwrap_or("?");
+    let test_name = TestName::try_from(test).ok();
+    let label = test_name.map_or_else(
+        || test.to_owned(),
+        |name| {
+            let coverage = if name.is_partial() { ", partial" } else { "" };
+            format!("{test} ({}{coverage})", name.display_name())
+        },
+    );
     let passed = payload
         .get("passed")
         .and_then(|v| v.as_bool())
@@ -73,12 +81,12 @@ fn format_conformance_log(payload: &serde_json::Value, should_pass: Option<bool>
         Some(expected) => {
             let result_mark = if passed == expected { "[x]" } else { "[ ]" };
             if expected {
-                format!("{result_mark} {test}: {status}")
+                format!("{result_mark} {label}: {status}")
             } else {
-                format!("{result_mark} {test}: actual: {status} expected: FAIL")
+                format!("{result_mark} {label}: {status} (expected to fail)")
             }
         }
-        None => format!("{test}: {status}"),
+        None => format!("{label}: {status}"),
     };
     if !passed {
         if let Some(first_issue) = payload
@@ -90,6 +98,10 @@ fn format_conformance_log(payload: &serde_json::Value, should_pass: Option<bool>
         {
             line = format!("{line} - {first_issue}");
         }
+    }
+    if let Some(name) = test_name {
+        line.push_str(" — ");
+        line.push_str(name.summary());
     }
     line
 }
@@ -638,6 +650,13 @@ fn handle_conformance_event(
                         .copied()
                 });
             let log_msg = format_conformance_log(&parsed, should_pass);
+            let log_event = super::job_service::make_event(
+                "log",
+                "test_runner",
+                job_id,
+                serde_json::json!({"message": log_msg}),
+            );
+            let _ = event_tx.send(log_event);
             let event =
                 super::job_service::make_event("conformance_test_result", source, job_id, parsed);
             let send_result = event_tx.send(event);
@@ -647,13 +666,6 @@ fn handle_conformance_event(
                 sent_ok = send_result.is_ok(),
                 "stream_output: forwarded conformance event"
             );
-            let log_event = super::job_service::make_event(
-                "log",
-                "test_runner",
-                job_id,
-                serde_json::json!({"message": log_msg}),
-            );
-            let _ = event_tx.send(log_event);
         }
         Err(e) => {
             warn!("Failed to parse conformance event JSON: {e}, raw: {json_str}");
@@ -876,7 +888,7 @@ mod tests {
         let payload = serde_json::json!({"test": "MON_001", "passed": true, "comments": []});
         assert_eq!(
             format_conformance_log(&payload, Some(true)),
-            "[x] MON_001: PASS"
+            "[x] MON_001 (Monitoring): PASS — Checks receipt of supported monitoring inputs and whether analog readings are within bounds."
         );
     }
 
@@ -885,7 +897,7 @@ mod tests {
         let payload = serde_json::json!({"test": "MON_001", "passed": false, "comments": []});
         assert_eq!(
             format_conformance_log(&payload, Some(true)),
-            "[ ] MON_001: FAIL"
+            "[ ] MON_001 (Monitoring): FAIL — Checks receipt of supported monitoring inputs and whether analog readings are within bounds."
         );
     }
 
@@ -894,7 +906,7 @@ mod tests {
         let payload = serde_json::json!({"test": "CURVE_001", "passed": false, "comments": []});
         assert_eq!(
             format_conformance_log(&payload, Some(false)),
-            "[x] CURVE_001: actual: FAIL expected: FAIL"
+            "[x] CURVE_001 (Reference Indication, partial): FAIL (expected to fail) — Checks reference indication points, curve output writes, and curve readback."
         );
     }
 
@@ -903,7 +915,7 @@ mod tests {
         let payload = serde_json::json!({"test": "CURVE_001", "passed": true, "comments": []});
         assert_eq!(
             format_conformance_log(&payload, Some(false)),
-            "[ ] CURVE_001: actual: PASS expected: FAIL"
+            "[ ] CURVE_001 (Reference Indication, partial): PASS (expected to fail) — Checks reference indication points, curve output writes, and curve readback."
         );
     }
 
@@ -974,7 +986,8 @@ mod tests {
         // Wait for task to finish (input is finite)
         handle.await.unwrap();
 
-        // Should have received three events: conformance result + its formatted log + the plain log line
+        // The explanation precedes the result so it appears before any scenario summary.
+        let e2 = rx.try_recv().expect("Should have conformance log event");
         let e1 = rx.try_recv().expect("Should have conformance event");
         assert_eq!(e1.event_type, "conformance_test_result");
         assert_eq!(e1.source, "control_station");
@@ -997,11 +1010,12 @@ mod tests {
         assert_eq!(msg.get("scenario_id").and_then(|v| v.as_str()), Some("sc1"));
 
         // The conformance event is also echoed to the log panel as a human-readable entry.
-        let e2 = rx.try_recv().expect("Should have conformance log event");
         assert_eq!(e2.event_type, "log");
         assert_eq!(
             e2.message["message"].as_str(),
-            Some("[x] MON_001: PASS"),
+            Some(
+                "[x] MON_001 (Monitoring): PASS — Checks receipt of supported monitoring inputs and whether analog readings are within bounds."
+            ),
             "conformance log should show that the result matched the expectation"
         );
 

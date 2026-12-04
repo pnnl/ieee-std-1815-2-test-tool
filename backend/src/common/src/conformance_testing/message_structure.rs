@@ -40,6 +40,72 @@ pub enum TestName {
     PSIG_001,
 }
 
+impl TestName {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::MON_001 => "Monitoring",
+            Self::ALARM_001 => "Alarm Reporting",
+            Self::CONN_001 => "Connect and Disconnect",
+            Self::SERV_001 => "Cease to Energize and Return to Service",
+            Self::OP_001 => "Operation States",
+            Self::CURVE_001 => "Reference Indication",
+            Self::CURVE_002 => "Curve Locking",
+            Self::CURVE_003 => "Mode Type Mismatch",
+            Self::VRT_001 => "Voltage Ride-Through",
+            Self::FRT_001 => "Frequency Ride-Through",
+            Self::FW_001 => "Frequency-Watt",
+            Self::DRCS_001 => "Dynamic Reactive Current Support",
+            Self::DVW_001 => "Dynamic Volt-Watt",
+            Self::APL_001 => "Active Power Limit",
+            Self::CHG_001 => "Charge/Discharge Storage",
+            Self::CCM_001 => "Coordinates Charge/Discharge Management",
+            Self::APR1_001 => "Active Power Response 1",
+            Self::APR2_001 => "Active Power Response 2",
+            Self::APR3_001 => "Active Power Response 3",
+            Self::AGC_001 => "Automatic Generation Control",
+            Self::APS_001 => "Active Power Smoothing",
+            Self::VW_001 => "Volt-Watt",
+            Self::FWC_001 => "Frequency-Watt",
+            Self::CVAR_001 => "Constant VAR",
+            Self::FPF_001 => "Fixed Power Factor",
+            Self::VV_001 => "Volt-VAR Control",
+            Self::WV_001 => "Watt-VAR Control",
+            Self::PFC_001 => "Power Factor Correction",
+            Self::PSIG_001 => "Pricing Signal Control",
+            Self::SCHED_001 => "Backward-Compatible Scheduling",
+            Self::SCHED_002 => "Scheduling",
+        }
+    }
+
+    pub fn is_partial(self) -> bool {
+        !matches!(self, Self::MON_001 | Self::ALARM_001)
+    }
+
+    /// The checks implemented by the tool, not the full standard test procedure.
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::MON_001 => {
+                "Checks receipt of supported monitoring inputs and whether analog readings are within bounds."
+            }
+            Self::ALARM_001 => "Checks whether supported alarm status points are reported.",
+            Self::CURVE_001 => {
+                "Checks reference indication points, curve output writes, and curve readback."
+            }
+            Self::CURVE_002 => {
+                "Checks curve locking points, curve output writes, and curve readback."
+            }
+            Self::CURVE_003 => "Checks mode type points, curve output writes, and curve readback.",
+            Self::SCHED_001 => {
+                "Checks scheduling point reads and writes and backward-compatible schedule readback."
+            }
+            Self::SCHED_002 => {
+                "Checks scheduling point reads and writes and IEEE 1815.2 schedule readback."
+            }
+            _ => "Checks applicable point reads, writes, and analog bounds for this mode.",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct SunSpecComment {
     pub uid: String,

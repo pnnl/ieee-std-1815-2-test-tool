@@ -13,21 +13,29 @@ export type ControlModeTest = {
   testId: TestName
   implemented: ImplementationStatus
   displayName: string
+  description?: string
 }
 
 type ControlModeTestMetadata = {
   implemented: ImplementationStatus
   displayName: string
+  description?: string
 }
+
+export const partialCoverageExplanation =
+  'Partial means the tool implements only part of the test. These checks focus on IEEE 1815.2 point and communication behavior, not the DER’s full electrical response.'
 
 export const testNameToControlModeTest = {
   MON_001: {
     implemented: ImplementationStatus.Implemented,
     displayName: 'Monitoring',
+    description:
+      'Checks receipt of supported monitoring inputs and whether analog readings are within bounds.',
   },
   ALARM_001: {
     implemented: ImplementationStatus.Implemented,
     displayName: 'Alarm Reporting',
+    description: 'Checks whether supported alarm status points are reported.',
   },
   CONN_001: {
     implemented: ImplementationStatus.PartiallyImplemented,
@@ -44,14 +52,20 @@ export const testNameToControlModeTest = {
   CURVE_001: {
     implemented: ImplementationStatus.PartiallyImplemented,
     displayName: 'Reference Indication',
+    description:
+      'Checks reference indication points, curve output writes, and curve readback.',
   },
   CURVE_002: {
     implemented: ImplementationStatus.PartiallyImplemented,
     displayName: 'Curve Locking',
+    description:
+      'Checks curve locking points, curve output writes, and curve readback.',
   },
   CURVE_003: {
     implemented: ImplementationStatus.PartiallyImplemented,
     displayName: 'Mode Type Mismatch',
+    description:
+      'Checks mode type points, curve output writes, and curve readback.',
   },
   VRT_001: {
     implemented: ImplementationStatus.PartiallyImplemented,
@@ -140,9 +154,13 @@ export const testNameToControlModeTest = {
   SCHED_001: {
     implemented: ImplementationStatus.PartiallyImplemented,
     displayName: 'Backward-Compatible Scheduling',
+    description:
+      'Checks scheduling point reads and writes and backward-compatible schedule readback.',
   },
   SCHED_002: {
     implemented: ImplementationStatus.PartiallyImplemented,
     displayName: 'Scheduling',
+    description:
+      'Checks scheduling point reads and writes and IEEE 1815.2 schedule readback.',
   },
 } as const satisfies Record<string, ControlModeTestMetadata>

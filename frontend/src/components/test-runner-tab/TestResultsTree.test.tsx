@@ -125,3 +125,31 @@ describe('TestResultsTree applicability notes', () => {
     },
   )
 })
+
+it('explains partial coverage and expected failures in the test information', async () => {
+  render(
+    <TestResultsTree
+      scenarios={[
+        {
+          id: 'unsupported',
+          name: 'Unsupported',
+          description: 'Unsupported point writes',
+          expected_tests: [{ test_id: 'VV_001', should_pass: false }],
+        },
+      ]}
+      results={{}}
+      hasStarted={false}
+      enabledScenarios={{ unsupported: true }}
+      onToggleScenario={vi.fn()}
+      onSetAllScenarios={vi.fn()}
+    />,
+  )
+  fireEvent.click(screen.getByRole('treeitem', { name: 'Unsupported' }))
+  fireEvent.click(await screen.findByRole('button', { name: 'About VV_001' }))
+  expect(
+    await screen.findByText(/Partial means the tool implements only part/),
+  ).toBeInTheDocument()
+  expect(
+    screen.getByText(/a FAIL result matches this scenario/),
+  ).toBeInTheDocument()
+})

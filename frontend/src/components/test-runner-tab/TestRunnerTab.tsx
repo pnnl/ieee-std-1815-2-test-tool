@@ -1,3 +1,4 @@
+import { getLogMessageColor } from './logColor'
 import { useState, useRef, useEffect } from 'react'
 import { Group, Panel, Separator } from 'react-resizable-panels'
 import {
@@ -228,7 +229,7 @@ function TestRunnerTab({
           ) {
             eventSourceRef.current?.close()
             eventSourceRef.current = null
-            addLog('web_client', 'All scenarios finished.')
+            addLog('web_client', 'Test run finished.')
           }
         } catch (e) {
           console.error('Failed to parse event:', e)
@@ -298,6 +299,7 @@ function TestRunnerTab({
         setProcessStatus('test_runner', 'stopped')
         setProcessStatus('control_station', 'stopped')
         setProcessStatus('outstation', 'stopped')
+        addLog('web_client', 'Test runner stopped.')
       }
     } catch (error) {
       setProcessStatus('test_runner', 'error')
@@ -310,7 +312,6 @@ function TestRunnerTab({
         eventSourceRef.current.close()
         eventSourceRef.current = null
       }
-      addLog('web_client', 'Test runner stopped.')
       setJobId(null)
       setIsConnecting(false)
     }
@@ -453,37 +454,6 @@ function TestRunnerTab({
   ) : (
     <ListVideo size={24} aria-hidden="true" />
   )
-
-  const getLogMessageColor = (message: string) => {
-    // The runner's marker accounts for expected failures; honor it before
-    // checking status words or diagnostic text in the message.
-    if (message.startsWith('[x] ')) {
-      return '#83d45a'
-    }
-    if (message.startsWith('[ ] ')) {
-      return '#fc7173'
-    }
-    if (/^[A-Z][A-Z0-9_]*: PASS\b/.test(message)) {
-      return '#83d45a'
-    }
-
-    if (message.includes('✓')) {
-      return '#83d45a' // Green for success
-    } else if (
-      message.includes('✗') ||
-      message.toLowerCase().includes('error') ||
-      message.toLowerCase().includes('fail') ||
-      message.toLowerCase().includes('panic')
-    ) {
-      return '#fc7173' // Red for errors
-    } else if (message.toLowerCase().includes('warn')) {
-      return '#ffc852' // Orange for warnings
-    } else if (message.toLowerCase().includes('success')) {
-      return '#81ff43' // Green for success
-    }
-
-    return '#f2f6f7'
-  }
 
   return (
     <div className={styles.testRunnerTab}>
@@ -642,7 +612,9 @@ function TestRunnerTab({
                       [{getSourceLabel(log.source)}]
                     </span>{' '}
                     <span
-                      style={{ color: getLogMessageColor(log.message) }}
+                      style={{
+                        color: getLogMessageColor(log.message, log.source),
+                      }}
                       className={styles.logMessage}
                     >
                       {log.message}

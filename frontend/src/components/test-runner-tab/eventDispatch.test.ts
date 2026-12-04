@@ -63,7 +63,7 @@ describe('dispatchTestRunnerEvent', () => {
     expect(callbacks.addLog).toHaveBeenCalledTimes(1)
     expect(callbacks.addLog).toHaveBeenCalledWith(
       'test_runner',
-      'all_complete: All scenarios complete',
+      'All scenarios complete',
     )
   })
 

@@ -17,23 +17,12 @@ export interface EventDispatchCallbacks {
   warnUnknown: (eventData: TestRunnerEvent) => void
 }
 
-/**
- * Format a scenario_status message as a single log line. Both `scenario_id`
- * and `scenario_name` may be absent (e.g. for the terminal `all_complete`
- * envelope), so the formatter keys on `status` and prefixes with the
- * scenario name only when present.
- *
- * Examples:
- *   { status: 'error', scenario_name: 'Configuration', message: 'Broken pipe' }
- *     -> '[Configuration] error: Broken pipe'
- *   { status: 'all_complete', message: 'All scenarios complete' }
- *     -> 'all_complete: All scenarios complete'
- *   { status: 'passed', scenario_name: 'Configuration' }
- *     -> '[Configuration] passed'
- */
 function formatScenarioStatusLog(
   message: TestRunnerScenarioStatusMessage,
 ): string {
+  if (message.status === 'all_complete') {
+    return message.message ?? 'All scenarios finished.'
+  }
   const prefix = message.scenario_name ? `[${message.scenario_name}] ` : ''
   const body = message.message
     ? `${message.status}: ${message.message}`

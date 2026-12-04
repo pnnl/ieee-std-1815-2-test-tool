@@ -4,6 +4,7 @@ import { ItemInstance, syncDataLoaderFeature } from '@headless-tree/core'
 import {
   type ControlModeTest,
   ImplementationStatus,
+  partialCoverageExplanation,
   testNameToControlModeTest,
 } from './expectedTests'
 import { ConformanceTestResult } from './types'
@@ -399,16 +400,14 @@ export default function TestResultsTree({
               hasStarted,
               shouldPass,
             )
+            const isPartial =
+              scenarioOrTest.implemented ===
+              ImplementationStatus.PartiallyImplemented
             const xFailBadge = shouldPass ? null : (
               <Badge size="1" style={{ marginTop: 2 }}>
                 xfail
               </Badge>
             )
-            const partialTag =
-              scenarioOrTest.implemented ===
-              ImplementationStatus.Implemented ? null : (
-                <span style={{ opacity: 0.5 }}>partial</span>
-              )
 
             return (
               <div
@@ -427,7 +426,33 @@ export default function TestResultsTree({
                   <Box>
                     {scenarioEnabled && <StatusIcon status={testStatus} />}{' '}
                     {scenarioOrTest.testId}: {scenarioOrTest.displayName}{' '}
-                    {partialTag}
+                    {isPartial && <span style={{ opacity: 0.5 }}>partial</span>}
+                    <Popover.Root>
+                      <Popover.Trigger onClick={(e) => e.stopPropagation()}>
+                        <IconButton
+                          variant="ghost"
+                          color="gray"
+                          size="1"
+                          ml="1"
+                          aria-label={`About ${scenarioOrTest.testId}`}
+                        >
+                          <InfoIcon size="15" />
+                        </IconButton>
+                      </Popover.Trigger>
+                      <Popover.Content>
+                        <p>
+                          {scenarioOrTest.description ??
+                            'Checks applicable point reads, writes, and analog bounds for this mode.'}
+                        </p>
+                        {isPartial && <p>{partialCoverageExplanation}</p>}
+                        {!shouldPass && (
+                          <p>
+                            Expected to fail (xfail): a FAIL result matches this
+                            scenario’s expectation; a PASS result does not.
+                          </p>
+                        )}
+                      </Popover.Content>
+                    </Popover.Root>
                   </Box>
                   <Box>{xFailBadge}</Box>
                   {scenarioOrTest.applicabilityNote && (

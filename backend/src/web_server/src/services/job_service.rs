@@ -6,12 +6,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::conformance_testing::message_structure::TestName;
 use common::profile::validation::Validated;
-use serde::de::Error;
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::{Mutex, broadcast};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::{Instrument, Level, debug, error, info, span, warn};
+use tracing::{Instrument, Level, error, info, span, warn};
 use uuid::Uuid;
 
 use common::profile::PicsProfile;
@@ -292,6 +291,7 @@ impl JobService {
             .get_mut(job_id)
             .ok_or_else(|| format!("Job '{job_id}' not found"))?;
 
+        emit_runner_log(&state.event_tx, job_id, "Test run cancelled.");
         // Signal cancellation (stops IO streaming tasks)
         state.cancel_token.cancel();
         state.status = JobStatus::Stopping;
@@ -649,6 +649,9 @@ async fn run_job_background(
             CompileStep::AlreadyBuilt => true,
             CompileStep::Building(handle) => handle.await.unwrap_or(false),
         };
+        if cancel_token.is_cancelled() {
+            return;
+        }
         if !compile_ok {
             emit_status_update(&current_statuses, &event_tx, &job_id, "outstation", "error");
             update_job_status(&jobs, &job_id, JobStatus::Failed).await;
@@ -707,6 +710,9 @@ async fn run_job_background(
             CompileStep::AlreadyBuilt => true,
             CompileStep::Building(handle) => handle.await.unwrap_or(false),
         };
+        if cancel_token.is_cancelled() {
+            return;
+        }
         if !compile_ok {
             emit_status_update(
                 &current_statuses,
@@ -725,13 +731,16 @@ async fn run_job_background(
         if use_ref_outstation {
             let _ = event_tx.send(make_event("log", "test_runner", &job_id,
                 serde_json::json!({"message": format!("Waiting for outstation at {outstation_ip}:{outstation_port}...")})));
-            let port_result = process_manager::wait_for_tcp_port_with_child(
+            let port_result = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => return,
+                result = process_manager::wait_for_tcp_port_with_child(
                 &outstation_ip,
                 outstation_port,
                 Duration::from_secs(OUTSTATION_STARTUP_WAIT_SECS),
                 outstation_child.as_mut(),
-            )
-            .await;
+                ) => result,
+            };
             match &port_result {
                 process_manager::PortWaitResult::Ready => {
                     info!(job_id = %job_id, "run_job_background: outstation port is ready");
@@ -826,6 +835,9 @@ async fn run_job_background(
     // Update job state with spawned processes and transition to Running
     {
         let mut job_lock = jobs.lock().await;
+        if cancel_token.is_cancelled() {
+            return;
+        }
         if let Some(state) = job_lock.get_mut(&job_id) {
             state.status = JobStatus::Running;
             state.outstation_child = outstation_child;
@@ -1117,10 +1129,16 @@ fn apply_scenario_transform(
         .map_err(|e| format!("Failed to serialize transformed profile: {e}"))
 }
 
-/// Run the scenarios for a job in the sequence in `scenario_ids`.
-///
-/// Send each scenario to the control station through standard input. Before the
-/// next scenario starts, wait for all expected conformance test results.
+fn emit_runner_log(tx: &broadcast::Sender<JobEvent>, job_id: &str, message: impl AsRef<str>) {
+    let _ = tx.send(make_event(
+        "log",
+        "test_runner",
+        job_id,
+        serde_json::json!({ "message": message.as_ref() }),
+    ));
+}
+
+/// Send each scenario profile and wait for the configured conformance results.
 #[allow(clippy::too_many_arguments)]
 fn run_all_scenarios_new_thread(
     job_id: String,
@@ -1135,281 +1153,227 @@ fn run_all_scenarios_new_thread(
     full_profile: Option<Arc<Validated<PicsProfile>>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        info!(job_id = %job_id, scenario_count = scenario_ids.len(), "orchestrator: starting scenario loop");
-
-        for scenario_id in &scenario_ids {
-            let scenario_span = span!(Level::INFO, "scenario_loop", scenario_id = %scenario_id);
-            // TODO: Move the logic for each scenario to a separate function.
+        let selected: Vec<_> = scenario_ids
+            .iter()
+            .map(|id| (id, scenarios.iter().find(|scenario| &scenario.id == id)))
+            .collect();
+        let total = selected.len();
+        if cancel_token.is_cancelled() {
+            return;
+        }
+        let names = selected
+            .iter()
+            .map(|(id, scenario)| scenario.map_or(id.as_str(), |s| s.name.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        emit_runner_log(
+            &event_tx,
+            &job_id,
+            format!("Selected scenarios ({total}): {names}."),
+        );
+        if selected
+            .iter()
+            .filter_map(|(_, scenario)| *scenario)
+            .flat_map(|scenario| &scenario.expected_tests)
+            .any(|test| test.test_id.is_partial())
+        {
+            emit_runner_log(
+                &event_tx,
+                &job_id,
+                "Partial means the tool implements only part of the test. These checks focus on IEEE 1815.2 point and communication behavior, not the DER’s full electrical response.",
+            );
+        }
+        let mut completed = 0;
+        let mut timed_out = 0;
+        let mut errors = 0;
+        for (index, (scenario_id, scenario)) in selected.into_iter().enumerate() {
+            let name = scenario.map_or(scenario_id.as_str(), |s| s.name.as_str());
+            let label = format!("[{name}]");
+            let log =
+                |message: &str| emit_runner_log(&event_tx, &job_id, format!("{label} {message}"));
             if cancel_token.is_cancelled() {
-                info!(job_id = %job_id, "orchestrator: cancelled, stopping scenario loop");
                 return;
             }
-
-            // Look up scenario metadata to find expected tests
-            let scenario_meta = scenarios.iter().find(|s| &s.id == scenario_id);
-            let scenario_name = scenario_meta
-                .map(|s| s.name.clone())
-                .unwrap_or_else(|| scenario_id.clone());
-            let expected_test_ids: Vec<TestName> = scenario_meta
-                .map(|s| s.expected_tests.iter().map(|t| t.test_id).collect())
-                .unwrap_or_default();
-
-            info!(
-                job_id = %job_id,
-                scenario_id = %scenario_id,
-                scenario_name = %scenario_name,
-                expected_test_count = expected_test_ids.len(),
-                "orchestrator: starting scenario"
-            );
-
-            // Emit "starting scenario" event
-            let _ = event_tx.send(make_event(
-                "scenario_status",
-                "test_runner",
-                &job_id,
-                serde_json::json!({
-                    "event_type": "scenario_status",
-                    "status": "starting",
-                    "scenario_id": scenario_id,
-                    "scenario_name": scenario_name,
-                }),
-            ));
-
-            // Apply scenario-specific profile transform.
-            // Note: this round-trips through PicsProfile (JSON -> struct -> transform -> JSON).
-            // Any JSON fields not modelled in PicsProfile will be silently dropped.
-            let transformed_profile = match apply_scenario_transform(
+            let step = index + 1;
+            let description = scenario.map_or("No scenario description available.", |s| {
+                s.description.as_str()
+            });
+            log(&format!("Scenario {step}/{total}: {description}"));
+            let expected = scenario.map_or(&[][..], |s| s.expected_tests.as_slice());
+            let mut results: HashMap<_, _> = expected
+                .iter()
+                .map(|t| (t.test_id, (t.should_pass, None)))
+                .collect();
+            // Subscribe before writing to stdin so fast results cannot be missed.
+            let mut rx = event_tx.subscribe();
+            let transformed = match apply_scenario_transform(
                 scenario_id,
                 profile.clone(),
                 full_profile.as_deref(),
             ) {
-                Ok(v) => v,
+                Ok(profile) => profile,
                 Err(e) => {
-                    error!(job_id = %job_id, scenario_id = %scenario_id, error = %e, "orchestrator: profile transform failed, skipping scenario");
-                    let _ = event_tx.send(make_event(
-                        "scenario_status",
-                        "test_runner",
-                        &job_id,
-                        serde_json::json!({
-                            "status": "error",
-                            "scenario_id": scenario_id,
-                            "scenario_name": scenario_name,
-                            "message": e,
-                        }),
-                    ));
+                    log(&format!("Could not prepare scenario: {e}"));
+                    errors += 1;
                     continue;
                 }
             };
-            let profile_json = match serde_json::to_string(&transformed_profile) {
-                Ok(json) => json,
-                Err(e) => {
-                    warn!(job_id = %job_id, scenario_id = %scenario_id, error = %e, "orchestrator: failed to serialize transformed profile");
-                    let _ = event_tx.send(make_event(
-                        "scenario_status",
-                        "test_runner",
-                        &job_id,
-                        serde_json::json!({
-                            "event_type": "scenario_status",
-                            "status": "error",
-                            "scenario_id": scenario_id,
-                            "scenario_name": scenario_name,
-                            "message": format!("Failed to serialize profile: {e}"),
-                        }),
-                    ));
-                    continue;
-                }
-            };
-
-            // Send the new_scenario command via stdin
-            let command = format!("new_scenario {scenario_id} {profile_json}");
-            if let Err(e) = process_manager::send_stdin_command_shared(&cs_stdin, &command)
-                .instrument(scenario_span.clone())
-                .await
-            {
-                warn!(job_id = %job_id, scenario_id = %scenario_id, error = %e, "orchestrator: failed to send scenario command");
-                let _ = event_tx.send(make_event(
-                    "scenario_status",
-                    "test_runner",
-                    &job_id,
-                    serde_json::json!({
-                        "event_type": "scenario_status",
-                        "status": "error",
-                        "scenario_id": scenario_id,
-                        "scenario_name": scenario_name,
-                        "message": format!("Failed to send scenario command: {e}"),
-                    }),
+            let command = format!("new_scenario {scenario_id} {transformed}");
+            let span = span!(Level::INFO, "scenario_loop", %scenario_id);
+            if results.is_empty() {
+                log(
+                    "No conformance results are configured for the runner to wait for in this scenario.",
+                );
+            } else {
+                let passes = results
+                    .values()
+                    .filter(|(should_pass, _)| *should_pass)
+                    .count();
+                let fails = results.len() - passes;
+                let partial = results.keys().filter(|name| name.is_partial()).count();
+                log(&format!(
+                    "Expecting {} conformance results: {passes} expected to pass, {fails} expected to fail; {partial} partial.",
+                    results.len()
                 ));
+            }
+            let send = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => { log("Cancelled while sending the scenario profile."); return; }
+                result = process_manager::send_stdin_command_shared(&cs_stdin, &command).instrument(span) => result,
+            };
+            if let Err(e) = send {
+                log(&format!("Failed to send scenario profile: {e}"));
+                errors += 1;
                 continue;
             }
-
-            info!(job_id = %job_id, scenario_id = %scenario_id, "orchestrator: scenario command sent, waiting for results");
-
-            // Wait for conformance results from the broadcast channel
-            if expected_test_ids.is_empty() {
-                // No expected tests for this scenario. The control station processes
-                // the command synchronously, so give it a brief moment to finish.
-                info!(job_id = %job_id, scenario_id = %scenario_id, "orchestrator: no expected tests, using brief delay");
+            if results.is_empty() {
                 tokio::select! {
-                    _ = cancel_token.cancelled() => {
-                        info!(job_id = %job_id, scenario_id = %scenario_id, "orchestrator: cancelled during scenario delay");
-                        return;
-                    }
-                    _ = tokio::time::sleep(Duration::from_secs(2))
-                        .instrument(scenario_span.clone()) => {}
+                    biased;
+                    _ = cancel_token.cancelled() => { log("Cancelled while waiting to advance."); return; }
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
                 }
-            } else {
-                // Collect conformance results until each expected test has a result.
-                let mut rx = event_tx.subscribe();
-                let mut test_results: HashMap<TestName, Option<bool>> = expected_test_ids
-                    .iter()
-                    .map(|test_id| (*test_id, None))
-                    .collect();
-
-                let mut scenario_cancelled = false;
-                let wait_result = tokio::time::timeout(
-                    Duration::from_secs(SCENARIO_TIMEOUT_SECS),
-                    async {
-                        loop {
-                            if test_results.values().all(|test_result| test_result.is_some()) {
-                                break;
-                            }
-
-                            tokio::select! {
-                                _ = cancel_token.cancelled() => {
-                                    info!(job_id = %job_id, scenario_id = %scenario_id, "orchestrator: cancelled while waiting for results");
-                                    scenario_cancelled = true;
-                                    return;
-                                }
-                                event_result = rx.recv() => {
-                                    match event_result {
-                                        Ok(event) => {
-                                            if event.event_type == "conformance_test_result" {
-                                                let message = &event.message;
-                                                let event_scenario_id = message.get("scenario_id")
-                                                    .and_then(|value| value.as_str())
-                                                    .unwrap_or("");
-                                                if event_scenario_id != scenario_id.as_str() {
-                                                    continue;
-                                                }
-                                                let test_id: TestName = match message.get("test")
-                                                    .and_then(|value| value.as_str())
-                                                    .and_then(|s| TestName::try_from(s).ok())
-                                                    .ok_or_else(|| serde_json::Error::custom("Failed to parse test name")) {
-                                                    Ok(test_id) => test_id,
-                                                    Err(e) => {
-                                                        warn!(job_id = %job_id, scenario_id = %scenario_id, error = %e, "orchestrator: failed to parse test name from conformance result");
-                                                        continue;
-                                                    }
-                                                };
-
-                                                let test_passed = message.get("passed")
-                                                    .and_then(|value| value.as_bool())
-                                                    .unwrap_or(false);
-
-                                                if let Some(test_result) = test_results.get_mut(&test_id) {
-                                                    if test_result.is_none() {
-                                                        *test_result = Some(test_passed);
-                                                        let resolved_test_count = test_results
-                                                            .values()
-                                                            .filter(|test_result| test_result.is_some())
-                                                            .count();
-                                                        debug!(
-                                                            job_id = %job_id,
-                                                            scenario_id = %scenario_id,
-                                                            test = %test_id,
-                                                            pass = test_passed,
-                                                            resolved = resolved_test_count,
-                                                            total = test_results.len(),
-                                                            "orchestrator: conformance result received"
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        Err(broadcast::error::RecvError::Lagged(missed_message_count)) => {
-                                            warn!(job_id = %job_id, lagged = missed_message_count, "orchestrator: broadcast receiver lagged");
-                                        }
-                                        Err(broadcast::error::RecvError::Closed) => {
-                                            warn!(job_id = %job_id, "orchestrator: broadcast channel closed");
-                                            return;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    },
-                )
-                .instrument(scenario_span.clone())
-                .await;
-
-                if scenario_cancelled {
+                log("Scenario profile sent; no conformance results awaited.");
+                completed += 1;
+                continue;
+            }
+            let timeout = Duration::from_secs(SCENARIO_TIMEOUT_SECS);
+            let outcome = wait_for_scenario_results(
+                &mut rx,
+                scenario_id,
+                &mut results,
+                &cancel_token,
+                timeout,
+            )
+            .await;
+            let count = results.len();
+            let received = results
+                .values()
+                .filter(|(_, actual)| actual.is_some())
+                .count();
+            match outcome {
+                WaitOutcome::Cancelled => {
+                    log(&format!(
+                        "Cancelled while waiting for results ({received}/{count} received)."
+                    ));
                     return;
                 }
-
-                if wait_result.is_err() {
-                    let unresolved_test_ids: Vec<&TestName> = test_results
-                        .iter()
-                        .filter(|(_, test_result)| test_result.is_none())
-                        .map(|(test_id, _)| test_id)
-                        .collect();
-                    warn!(
-                        job_id = %job_id,
-                        scenario_id = %scenario_id,
-                        unresolved_count = unresolved_test_ids.len(),
-                        "orchestrator: timed out waiting for test results"
-                    );
-                    let _ = event_tx.send(make_event(
-                        "scenario_status",
-                        "test_runner",
-                        &job_id,
-                        serde_json::json!({
-                            "event_type": "scenario_status",
-                            "status": "timeout",
-                            "scenario_id": scenario_id,
-                            "scenario_name": scenario_name,
-                            "message": format!("Did not receive {} test result(s) before the timeout", unresolved_test_ids.len()),
-                        }),
+                WaitOutcome::TimedOut => {
+                    let missing = format_missing_tests(&results);
+                    log(&format!(
+                        "Timed out after {} seconds ({received}/{count} results received; missing: {missing}).",
+                        timeout.as_secs()
                     ));
+                    timed_out += 1;
+                }
+                WaitOutcome::StreamClosed => {
+                    log("Error: the result stream closed before all results arrived.");
+                    errors += 1;
+                }
+                WaitOutcome::Complete => {
+                    let matched = results
+                        .values()
+                        .filter(|(expected, actual)| *actual == Some(*expected))
+                        .count();
+                    log(&format!(
+                        "Results received: {matched}/{count} matched the expected outcome."
+                    ));
+                    completed += 1;
                 }
             }
-
-            if cancel_token.is_cancelled() {
-                info!(job_id = %job_id, scenario_id = %scenario_id, "orchestrator: cancelled before completing scenario");
-                return;
-            }
-
-            // Emit "scenario complete" event
-            let _ = event_tx.send(make_event(
-                "scenario_status",
-                "test_runner",
-                &job_id,
-                serde_json::json!({
-                    "event_type": "scenario_status",
-                    "status": "complete",
-                    "scenario_id": scenario_id,
-                    "scenario_name": scenario_name,
-                }),
-            ));
-
-            info!(job_id = %job_id, scenario_id = %scenario_id, "orchestrator: scenario complete");
         }
-
-        // All scenarios done
-        let _ = event_tx.send(make_event(
-            "scenario_status",
-            "test_runner",
+        if cancel_token.is_cancelled() {
+            return;
+        }
+        emit_runner_log(
+            &event_tx,
             &job_id,
-            serde_json::json!({
-                "event_type": "scenario_status",
-                "status": "all_complete",
-                "message": "All scenarios complete",
-            }),
-        ));
-
-        info!(job_id = %job_id, "orchestrator: all scenarios complete, cleaning up child processes");
-
+            format!(
+                "Scenario summary: {completed}/{total} processed without interruption, {timed_out} timed out, {errors} could not run."
+            ),
+        );
         finish_job(job_id, jobs, event_tx, current_statuses, cancel_token).await;
     })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WaitOutcome {
+    Complete,
+    Cancelled,
+    TimedOut,
+    StreamClosed,
+}
+
+async fn wait_for_scenario_results(
+    rx: &mut broadcast::Receiver<JobEvent>,
+    scenario_id: &str,
+    results: &mut HashMap<TestName, (bool, Option<bool>)>,
+    cancel: &CancellationToken,
+    timeout: Duration,
+) -> WaitOutcome {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => WaitOutcome::Cancelled,
+        result = tokio::time::timeout(timeout, async {
+            while results.values().any(|(_, actual)| actual.is_none()) {
+                match rx.recv().await {
+                    Ok(event) if event.event_type == "conformance_test_result" => {
+                        let message = event.message;
+                        if message["scenario_id"].as_str() != Some(scenario_id) { continue; }
+                        if let Some((test, actual)) = message["test"].as_str()
+                            .and_then(|id| TestName::try_from(id).ok()).zip(message["passed"].as_bool())
+                            && let Some((_, result)) = results.get_mut(&test)
+                        {
+                            result.get_or_insert(actual);
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(missed)) => warn!(scenario_id, missed, "Scenario result receiver lagged"),
+                    Err(broadcast::error::RecvError::Closed) => return false,
+                    _ => {}
+                }
+            }
+            true
+        }) => match result {
+            Ok(true) => WaitOutcome::Complete,
+            Ok(false) => WaitOutcome::StreamClosed,
+            Err(_) => WaitOutcome::TimedOut,
+        },
+    }
+}
+
+fn format_missing_tests(results: &HashMap<TestName, (bool, Option<bool>)>) -> String {
+    const MAX_LISTED: usize = 5;
+    let mut missing: Vec<_> = results
+        .iter()
+        .filter(|(_, (_, actual))| actual.is_none())
+        .map(|(test, _)| format!("{test} ({})", test.display_name()))
+        .collect();
+    missing.sort_unstable();
+    let remaining = missing.len().saturating_sub(MAX_LISTED);
+    missing.truncate(MAX_LISTED);
+    if remaining > 0 {
+        missing.push(format!("and {remaining} more"));
+    }
+    missing.join(", ")
 }
 
 /// Terminate any child processes still recorded for `job_id`, remove its
@@ -1472,6 +1436,10 @@ async fn finish_job(
 
         // Wait for IO tasks to finish
         for handle in io_handles {
+            // The scenario task calls this function; it cannot join itself.
+            if Some(handle.id()) == tokio::task::try_id() {
+                continue;
+            }
             match tokio::time::timeout(Duration::from_secs(5), handle).await {
                 Ok(_) => {}
                 Err(_) => {
@@ -1887,6 +1855,51 @@ mod tests {
             test_runner_status.is_some(),
             "expected test_runner status_update in replay, got: {:?}",
             replay
+        );
+    }
+
+    #[tokio::test]
+    async fn scenario_wait_counts_only_matching_results_and_times_out_on_missing_tests() {
+        let (tx, mut rx) = broadcast::channel(8);
+        for (scenario, test, passed) in [
+            ("other", "ALARM_001", true),
+            ("current", "MON_001", false),
+            ("current", "MON_001", true),
+        ] {
+            tx.send(make_event(
+                "conformance_test_result",
+                "control_station",
+                "job",
+                serde_json::json!({"scenario_id": scenario, "test": test, "passed": passed}),
+            ))
+            .unwrap();
+        }
+        let mut results = HashMap::from([
+            (TestName::MON_001, (false, None)),
+            (TestName::ALARM_001, (true, None)),
+        ]);
+        let cancel = CancellationToken::new();
+        assert_eq!(
+            wait_for_scenario_results(
+                &mut rx,
+                "current",
+                &mut results,
+                &cancel,
+                Duration::from_millis(20)
+            )
+            .await,
+            WaitOutcome::TimedOut
+        );
+        assert_eq!(results[&TestName::MON_001], (false, Some(false)));
+        assert_eq!(
+            format_missing_tests(&results),
+            "ALARM_001 (Alarm Reporting)"
+        );
+        cancel.cancel();
+        assert_eq!(
+            wait_for_scenario_results(&mut rx, "current", &mut results, &cancel, Duration::ZERO)
+                .await,
+            WaitOutcome::Cancelled
         );
     }
 
