@@ -1,6 +1,6 @@
-import type { PicsProfile } from '@/api/generated'
+import type { ConformanceCheck, PicsProfile } from '@/api/generated'
 import { flattenSection, type PointSection } from '@/profile/canonical'
-import type { ConformanceCheck, ConformanceTestResult } from './types'
+import type { ConformanceTestResult } from './types'
 
 export const POINT_CHECKS = [
   { check: 'written_to_outstation', label: 'Written to outstation' },

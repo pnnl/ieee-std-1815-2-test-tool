@@ -2164,6 +2164,18 @@
           }
         }
       },
+      "ConformanceCheck": {
+        "type": "string",
+        "enum": [
+          "received_from_outstation",
+          "written_to_outstation",
+          "within_profile_range",
+          "curve_readback_matches_profile",
+          "schedule_readback_matches_profile",
+          "present_in_profile",
+          "written_by_control_station"
+        ]
+      },
       "ControlStationConfig": {
         "type": "object",
         "required": [

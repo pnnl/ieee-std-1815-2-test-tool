@@ -59,6 +59,7 @@ use crate::services::job_service::JobService;
         crate::routes::health::HealthResponse,
         scenario_generator::Scenario,
         scenario_generator::ExpectedTest,
+        common::conformance_testing::message_structure::ConformanceCheck,
         crate::models::job::ControlStationConfig,
         crate::models::job::OutstationConfig,
         crate::models::job::DeviceUnderTest,

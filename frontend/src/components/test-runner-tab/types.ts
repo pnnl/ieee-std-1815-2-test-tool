@@ -1,3 +1,5 @@
+import type { ConformanceCheck } from '@/api/generated'
+
 // Service statuses
 export type ProcessName = 'test_runner' | 'control_station' | 'outstation'
 export type ProcessStatus =
@@ -73,15 +75,6 @@ export type SunSpecComment = {
   message: string
   passed: boolean
 }
-
-export type ConformanceCheck =
-  | 'received_from_outstation'
-  | 'written_to_outstation'
-  | 'within_profile_range'
-  | 'curve_readback_matches_profile'
-  | 'schedule_readback_matches_profile'
-  | 'present_in_profile'
-  | 'written_by_control_station'
 
 // General events
 export type TestRunnerEvent = {
