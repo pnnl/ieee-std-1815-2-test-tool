@@ -34,6 +34,7 @@ const PROCESS_STATUS_CLASSES: Partial<Record<ProcessStatus, string>> = {
 import type { PicsProfile } from '@/api/generated'
 import { toast } from 'sonner'
 import TestResultsTree from './TestResultsTree'
+import PointResultsTable from './PointResultsTable'
 import { type Scenario, fetchScenarios } from './scenarios'
 import { Button } from '../ui/button'
 import { Input } from '../ui/input'
@@ -121,10 +122,11 @@ function TestRunnerTab({
     }
   }, [logs])
 
-  // Fetch scenarios from API on mount
   useEffect(() => {
-    fetchScenarios()
+    let cancelled = false
+    fetchScenarios(profileData)
       .then((fetched) => {
+        if (cancelled) return
         setScenarios(fetched)
         setEnabledScenarios((prev) => {
           const defaults = Object.fromEntries(fetched.map((s) => [s.id, true]))
@@ -132,12 +134,16 @@ function TestRunnerTab({
         })
       })
       .catch((error) => {
+        if (cancelled) return
         toast.error(
           'Failed to load scenarios: ' +
             (error instanceof Error ? error.message : 'Unknown error'),
         )
       })
-  }, [])
+    return () => {
+      cancelled = true
+    }
+  }, [profileData])
 
   // Cleanup on unmount
   useEffect(() => {
@@ -354,7 +360,6 @@ function TestRunnerTab({
 
   const handleClearLogs = () => {
     setLogs([])
-    setTestResults({})
     logIdCounterRef.current = 0
   }
 
@@ -569,6 +574,14 @@ function TestRunnerTab({
         />
         <Panel id="test-runner-logs" minSize="250px">
           <div className={styles.testRunnerLogs}>
+            {deviceUnderTest === 'outstation' && (
+              <PointResultsTable
+                key={jobId}
+                profile={profileData}
+                results={testResults}
+                scenarios={scenarios}
+              />
+            )}
             <div className={styles.logControls}>
               <div className={styles.logFilterGroup}>
                 <span className={styles.filterLabel}>Filter:</span>

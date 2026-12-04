@@ -200,7 +200,7 @@ export default function TestResultsTree({
           type: 'test',
           scenario,
           testId: expected.test_id,
-          applicabilityNote: expected.applicability_note,
+          applicabilityNote: expected.applicability_note ?? undefined,
           ...testMeta,
         })
       }

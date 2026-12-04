@@ -434,6 +434,40 @@
             }
           }
         }
+      },
+      "post": {
+        "tags": [
+          "scenarios"
+        ],
+        "operationId": "scenarios_for_profile",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PicsProfile"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Conformance test scenarios for the submitted profile",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Scenario"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid profile or unsupported scenario configuration"
+          }
+        }
       }
     }
   },
@@ -2130,6 +2164,18 @@
           }
         }
       },
+      "ConformanceCheck": {
+        "type": "string",
+        "enum": [
+          "received_from_outstation",
+          "written_to_outstation",
+          "within_profile_range",
+          "curve_readback_matches_profile",
+          "schedule_readback_matches_profile",
+          "present_in_profile",
+          "written_by_control_station"
+        ]
+      },
       "ControlStationConfig": {
         "type": "object",
         "required": [
@@ -2912,7 +2958,8 @@
           "VV_001",
           "WV_001",
           "PFC_001",
-          "PSIG_001"
+          "PSIG_001",
+          "RESIDUAL"
         ]
       },
       "TransmissionI32": {
