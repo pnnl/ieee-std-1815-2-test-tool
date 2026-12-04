@@ -19,7 +19,8 @@ type PointResultsTableProps = {
 }
 
 type CheckColumn = (typeof POINT_CHECKS)[number]['check']
-type SortColumn = 'index' | 'name' | 'status' | CheckColumn
+type SortColumn =
+  'index' | 'name' | 'supportedByProfile' | 'status' | CheckColumn
 
 function resultRank(result: PointResult | undefined): number {
   if (!result) return 1
@@ -85,6 +86,9 @@ export default function PointResultsTable({
       let comparison: number
       if (sort.column === 'index' || sort.column === 'name') {
         comparison = compareText(first[sort.column], second[sort.column])
+      } else if (sort.column === 'supportedByProfile') {
+        comparison =
+          Number(first.supportedByProfile) - Number(second.supportedByProfile)
       } else if (sort.column === 'status') {
         comparison = statusRank(first) - statusRank(second)
       } else {
@@ -162,6 +166,7 @@ export default function PointResultsTable({
             <tr>
               {renderHeader('index', 'Point')}
               {renderHeader('name', 'Name')}
+              {renderHeader('supportedByProfile', 'Supported by profile')}
               {renderHeader('status', 'Status')}
               {POINT_CHECKS.map(({ check, label }) =>
                 renderHeader(check, label),
@@ -195,6 +200,7 @@ export default function PointResultsTable({
                 <tr key={row.index}>
                   <th scope="row">{row.index}</th>
                   <td>{row.name}</td>
+                  <td>{row.supportedByProfile ? 'Yes' : 'No'}</td>
                   <td
                     className={styles.resultCell}
                     aria-label={`${row.index}, Status: ${['Failed', 'No information', 'Passed'][status]}`}

@@ -154,6 +154,7 @@ impl JobService {
         profile: &Validated<PicsProfile>,
     ) -> Result<Vec<Scenario>, String> {
         let mut scenarios = self.scenarios.as_ref().clone();
+        scenario_generator::configure_bounds_expectations(&mut scenarios, profile);
         if let Some(full_profile) = &self.full_profile {
             scenario_generator::configure_unsupported_expectations(
                 &mut scenarios,

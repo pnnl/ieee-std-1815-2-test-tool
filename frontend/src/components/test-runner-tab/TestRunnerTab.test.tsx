@@ -925,9 +925,10 @@ describe('point results', () => {
     const columnHeaders = within(screen.getByRole('table')).getAllByRole(
       'columnheader',
     )
-    expect(columnHeaders[2]).toHaveTextContent('Status')
-    expect(columnHeaders[3]).toHaveTextContent('Written to outstation')
-    expect(columnHeaders[4]).toHaveTextContent('Received from outstation')
+    expect(columnHeaders[2]).toHaveTextContent('Supported by profile')
+    expect(columnHeaders[3]).toHaveTextContent('Status')
+    expect(columnHeaders[4]).toHaveTextContent('Written to outstation')
+    expect(columnHeaders[5]).toHaveTextContent('Received from outstation')
 
     const indices = () =>
       screen.getAllByRole('rowheader').map((row) => row.textContent)
@@ -971,17 +972,21 @@ describe('point results', () => {
     expect(indices()).toEqual(['AI2', 'AI3', 'AI10'])
     expect(
       within(screen.getByRole('table')).getAllByRole('columnheader'),
-    ).toHaveLength(8)
+    ).toHaveLength(9)
   })
 
-  it('sorts overall status by failed, unknown, and passed checks', () => {
+  it('sorts overall status and profile support independently', () => {
     const profile = {
       ...fakeProfile,
+      AI: { ...fakeProfile.AI, points: [] },
       BI: {
         ...fakeProfile.BI,
-        points: [{ point_index: 1 }, { point_index: 2 }, { point_index: 3 }],
+        points: [1, 2, 3].map((point_index) => ({
+          ...(fullProfileJson as PicsProfile).BI.points[0],
+          point_index,
+        })),
       },
-    } as PicsProfile
+    } satisfies PicsProfile
     const comment: SunSpecComment = {
       uid: 'uid',
       index: 'BI1',
@@ -1037,6 +1042,21 @@ describe('point results', () => {
     fireEvent.click(status)
     expect(status.closest('th')).toHaveAttribute('aria-sort', 'descending')
     expect(indices()).toEqual(['BI1', 'BI2', 'AI12', 'BI3'])
+
+    const support = screen.getByRole('button', {
+      name: 'Sort by Supported by profile',
+    })
+    const supportCell = (index: string) =>
+      within(
+        screen.getByRole('rowheader', { name: index }).closest('tr')!,
+      ).getAllByRole('cell')[1]
+    expect(supportCell('AI12')).toHaveTextContent(/^No$/)
+    expect(supportCell('BI3')).toHaveTextContent(/^Yes$/)
+    expect(supportCell('BI2')).toHaveTextContent(/^Yes$/)
+    fireEvent.click(support)
+    expect(indices()).toEqual(['AI12', 'BI1', 'BI2', 'BI3'])
+    fireEvent.click(support)
+    expect(indices()).toEqual(['BI1', 'BI2', 'BI3', 'AI12'])
   })
 
   it('shows only the selected scenario’s point results as events arrive', async () => {

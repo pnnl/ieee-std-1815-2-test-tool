@@ -1,4 +1,5 @@
 use common::conformance_testing::message_structure::TestName;
+#[cfg(test)]
 use std::collections::HashSet;
 
 use common::profile::validation::{Validated, ValidationErrors};
@@ -6,9 +7,9 @@ use serde::{Deserialize, Serialize};
 use strum::IntoEnumIterator;
 
 use common::conformance_testing::point_lists;
-use common::profile::{AoPoint, PicsProfile, ProfileIndex};
+use common::profile::{PicsProfile, ProfileIndex};
 
-use crate::update_profile::is_multiplex_selector_ao;
+use crate::update_profile::{is_multiplex_selector_ai, is_multiplex_selector_ao};
 
 /// A single expected test result within a scenario.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -112,18 +113,15 @@ fn all_fail() -> Vec<ExpectedTest> {
         .collect()
 }
 
-/// Returns true if the test has at least one AO point that exists in the profile.
-/// Tests with AO points will fail for lower/upper bounds scenarios because those
-/// scenarios set AO write values outside the outstation's accepted range.
-fn test_has_ao_points_in_profile(
-    test_id: &TestName,
-    ao_indices_in_profile: &HashSet<u16>,
-    profile: &ProfileIndex,
-) -> bool {
-    let points = points_for_test(test_id, profile);
-    points_to_ao_indices(&points.ao)
-        .iter()
-        .any(|index| ao_indices_in_profile.contains(index) && !is_multiplex_selector_ao(*index))
+/// Bounds scenarios change AI values. AOs without a configured AI are written
+/// with a fallback value clamped to their normal range, so they are not eligible.
+fn test_has_bounds_eligible_ao(test_id: &TestName, profile: &ProfileIndex) -> bool {
+    points_for_test(test_id, profile).ao.iter().any(|ao| {
+        !is_multiplex_selector_ao(ao.point_index)
+            && profile.ao_to_ai.get(&ao.point_index).is_some_and(|ai| {
+                !is_multiplex_selector_ai(*ai) && profile.ai_points.contains_key(ai)
+            })
+    })
 }
 
 fn points_for_test(test_id: &TestName, profile: &ProfileIndex) -> point_lists::ConformancePoints {
@@ -163,8 +161,33 @@ fn points_for_test(test_id: &TestName, profile: &ProfileIndex) -> point_lists::C
     }
 }
 
-fn points_to_ao_indices(ao_points: &[AoPoint]) -> Vec<u16> {
-    ao_points.iter().map(|point| point.point_index).collect()
+fn bounds_expected_tests(profile: &Validated<PicsProfile>) -> Vec<ExpectedTest> {
+    let profile_index = ProfileIndex::from_profile(profile);
+    TestName::iter()
+        .map(|test_id| {
+            let should_pass = !test_has_bounds_eligible_ao(&test_id, &profile_index);
+            ExpectedTest {
+                test_id,
+                should_pass,
+                applicability_note: should_pass
+                    .then(|| "Bounds check N/A: no eligible AO points.".to_string()),
+            }
+        })
+        .collect()
+}
+
+pub fn configure_bounds_expectations(scenarios: &mut [Scenario], profile: &Validated<PicsProfile>) {
+    let expected = bounds_expected_tests(profile);
+    for scenario in scenarios
+        .iter_mut()
+        .filter(|scenario| matches!(scenario.id.as_str(), "lower_bounds" | "upper_bounds"))
+    {
+        for test in &mut scenario.expected_tests {
+            if let Some(expectation) = expected.iter().find(|entry| entry.test_id == test.test_id) {
+                test.clone_from(expectation);
+            }
+        }
+    }
 }
 
 pub fn configure_unsupported_expectations(
@@ -207,29 +230,9 @@ pub fn configure_unsupported_expectations(
 
 /// Generate the full list of test scenarios with expected outcomes derived from the
 /// given profile. The lower/upper bounds expected tests are computed dynamically:
-/// any test whose AO point list intersects the profile's AO points is expected to fail,
-/// since `update_profile` will set those AO writes out of range.
+/// only tests with AO writes driven by configured AI values are eligible to fail.
 pub fn generate_scenarios(profile: &Validated<PicsProfile>) -> Vec<Scenario> {
-    let profile_index = ProfileIndex::from_profile(profile);
-    let ao_indices_in_profile: HashSet<u16> = profile
-        .ao
-        .all_ao_points()
-        .iter()
-        .map(|pt| pt.point_index)
-        .collect();
-
-    let bounds_expected_tests: Vec<ExpectedTest> = TestName::iter()
-        .map(|test_id| {
-            let should_pass =
-                !test_has_ao_points_in_profile(&test_id, &ao_indices_in_profile, &profile_index);
-            ExpectedTest {
-                test_id,
-                should_pass,
-                applicability_note: should_pass
-                    .then(|| "Bounds check N/A: no eligible AO points.".to_string()),
-            }
-        })
-        .collect();
+    let bounds_expected_tests = bounds_expected_tests(profile);
 
     let curve_expected_tests: Vec<ExpectedTest> = TestName::iter()
         .map(|test_id| {
@@ -475,16 +478,41 @@ mod tests {
     }
 
     #[test]
-    fn residual_includes_aos_without_configured_ai_values() {
-        let profile = load_default_profile();
-        let mut index = ProfileIndex::from_profile(&profile);
-        index.ao_points.retain(|point_index, _| *point_index == 3);
-        let ao_indices = HashSet::from([3]);
-        assert!(test_has_ao_points_in_profile(
-            &TestName::RESIDUAL,
-            &ao_indices,
-            &index
-        ));
+    fn residual_bounds_are_not_applicable_to_unpaired_outputs() {
+        let full_profile = load_default_profile();
+        let mut profile = full_profile.clone().into_unvalidated();
+        profile.ai = Default::default();
+        profile.ao = common::profile::AnalogOutputs {
+            points: profile
+                .ao
+                .points
+                .into_iter()
+                .filter(|point| point.point_index == 3)
+                .collect(),
+            ..Default::default()
+        };
+        let profile = profile.into_validated().unwrap();
+        let points = point_lists::residual(&ProfileIndex::from_profile(&profile));
+        assert_eq!(points.ao.len(), 1);
+        assert_eq!(points.ao[0].point_index, 3);
+
+        let mut scenarios = generate_scenarios(&full_profile);
+        configure_bounds_expectations(&mut scenarios, &profile);
+        for scenario in scenarios
+            .iter()
+            .filter(|s| matches!(s.id.as_str(), "lower_bounds" | "upper_bounds"))
+        {
+            let residual = scenario
+                .expected_tests
+                .iter()
+                .find(|test| test.test_id == TestName::RESIDUAL)
+                .unwrap();
+            assert!(residual.should_pass);
+            assert_eq!(
+                residual.applicability_note.as_deref(),
+                Some("Bounds check N/A: no eligible AO points.")
+            );
+        }
     }
 
     #[test]

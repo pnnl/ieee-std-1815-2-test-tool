@@ -199,8 +199,91 @@ describe('buildPointResults', () => {
       messages: ['Received', 'Not received'],
     })
     expect(row?.checks.within_profile_range).toBeUndefined()
+    expect(rows.some((item) => item.index === `Curve 1 ${index}`)).toBe(false)
     expect(rows.some((item) => item.index === 'AI999999')).toBe(false)
   })
+
+  it('shows Unsupported write results for AO3 removed from the submitted profile', () => {
+    const testProfile = structuredClone(profile)
+    testProfile.AO.points = testProfile.AO.points.filter(
+      (point) => point.point_index !== 3,
+    )
+    const comment: SunSpecComment = {
+      uid: 'DGEN.OplPct',
+      index: 'AO3',
+      check: 'written_to_outstation',
+      value: 'Not sent',
+      message: 'AO3 has not been written to the outstation',
+      passed: false,
+    }
+
+    const profileRows = buildPointResults(testProfile, {})
+    const rows = buildPointResults(testProfile, {
+      first: { ...result([comment]), scenario_id: 'unsupported' },
+      second: {
+        ...result([
+          {
+            ...comment,
+            message: 'AO3 has been written to the outstation',
+            passed: true,
+          },
+        ]),
+        scenario_id: 'unsupported',
+      },
+    })
+
+    expect(rows[rows.length - 1]).toEqual({
+      index: 'AO3',
+      name: 'DGEN.OplPct',
+      supportedByProfile: false,
+      checks: {
+        written_to_outstation: {
+          passed: false,
+          messages: [
+            'AO3 has not been written to the outstation',
+            'AO3 has been written to the outstation',
+          ],
+        },
+      },
+      curveReadbackApplicable: false,
+      scheduleReadbackApplicable: false,
+    })
+    expect(rows.slice(0, -1)).toEqual(profileRows)
+  })
+
+  it.each([
+    ['AI65535', 'curve_readback_matches_profile', true, false],
+    ['AI65535', 'schedule_readback_matches_profile', false, true],
+    ['BI65535', 'received_from_outstation', false, false],
+    ['BO65535', 'written_to_outstation', false, false],
+  ] as const)(
+    'adds a row for an absent %s with a %s check',
+    (index, check, curve, schedule) => {
+      const comment: SunSpecComment = {
+        uid: '',
+        index,
+        check,
+        value: '',
+        message: 'Check failed',
+        passed: false,
+      }
+      const rows = buildPointResults(profile, {
+        test: result([
+          { ...comment, index: 'AI65534', check: 'present_in_profile' },
+          comment,
+        ]),
+      })
+      expect(rows.some((row) => row.index === 'AI65534')).toBe(false)
+      expect(rows.find((row) => row.index === index)).toEqual({
+        index,
+        name: index,
+        supportedByProfile: false,
+        checks: { [check]: { passed: false, messages: ['Check failed'] } },
+        curveReadbackApplicable: curve,
+        scheduleReadbackApplicable: schedule,
+      })
+    },
+  )
 
   it('associates curve and schedule comparisons with point rows', () => {
     const index = `AI${profile.AI.curves[0].curve_type.point_index}`

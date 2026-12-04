@@ -26,6 +26,7 @@ export type PointResult = {
 export type PointResultRow = {
   index: string
   name: string
+  supportedByProfile: boolean
   checks: Partial<Record<PointCheck, PointResult>>
   curveReadbackApplicable: boolean
   scheduleReadbackApplicable: boolean
@@ -54,6 +55,7 @@ export function buildPointResults(
         row = {
           index,
           name: point.name,
+          supportedByProfile: true,
           checks: {},
           curveReadbackApplicable: false,
           scheduleReadbackApplicable: false,
@@ -134,11 +136,40 @@ export function buildPointResults(
     }
   }
 
+  // Unsupported can report points that are not in the submitted profile.
+  const commentRows = new Map<string, PointResultRow>()
   for (const result of Object.values(results)) {
     for (const comment of result.comments) {
-      const row = rows.get(comment.index)
       const column = POINT_CHECKS.find(({ check }) => check === comment.check)
-      if (!row || !column) continue
+      if (!column) continue
+      let row = rows.get(comment.index)
+      if (!row) {
+        const index = comment.index
+        if (
+          !/^(AI|AO|BI|BO)(0|[1-9]\d*)$/.test(index) ||
+          Number(index.slice(2)) > 0xffff
+        ) {
+          continue
+        }
+        row = commentRows.get(index)
+        if (!row) {
+          row = {
+            index,
+            name: comment.uid || index,
+            supportedByProfile: false,
+            checks: {},
+            curveReadbackApplicable: false,
+            scheduleReadbackApplicable: false,
+          }
+          commentRows.set(index, row)
+        }
+        if (column.check === 'curve_readback_matches_profile') {
+          row.curveReadbackApplicable = true
+        }
+        if (column.check === 'schedule_readback_matches_profile') {
+          row.scheduleReadbackApplicable = true
+        }
+      }
       const previous = row.checks[column.check]
       row.checks[column.check] = {
         passed: (previous?.passed ?? true) && comment.passed,
@@ -152,5 +183,5 @@ export function buildPointResults(
     }
   }
 
-  return [...new Set(rows.values())]
+  return [...new Set(rows.values()), ...commentRows.values()]
 }
