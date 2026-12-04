@@ -1,7 +1,7 @@
 use common::conformance_testing::message_structure::TestName;
 use std::collections::HashSet;
 
-use common::profile::validation::Validated;
+use common::profile::validation::{Validated, ValidationErrors};
 use serde::{Deserialize, Serialize};
 use strum::IntoEnumIterator;
 
@@ -120,48 +120,89 @@ fn test_has_ao_points_in_profile(
     ao_indices_in_profile: &HashSet<u16>,
     profile: &ProfileIndex,
 ) -> bool {
-    let ao_uids = match test_id {
-        TestName::MON_001 => points_to_ao_indices(&point_lists::mon_001(profile).ao),
-        TestName::RESIDUAL => points_to_ao_indices(&point_lists::residual(profile).ao),
-        TestName::ALARM_001 => points_to_ao_indices(&point_lists::alarm_001(profile).ao),
-        TestName::CONN_001 => points_to_ao_indices(&point_lists::conn_001(profile).ao),
-        TestName::SERV_001 => points_to_ao_indices(&point_lists::serv_001(profile).ao),
-        TestName::OP_001 => points_to_ao_indices(&point_lists::op_001(profile).ao),
-        TestName::CURVE_001 => points_to_ao_indices(&point_lists::curve_001(profile).ao),
-        TestName::CURVE_002 => points_to_ao_indices(&point_lists::curve_002(profile).ao),
-        TestName::CURVE_003 => points_to_ao_indices(&point_lists::curve_003(profile).ao),
-        TestName::VRT_001 => points_to_ao_indices(&point_lists::vrt_001(profile).ao),
-        TestName::FRT_001 => points_to_ao_indices(&point_lists::frt_001(profile).ao),
-        TestName::FW_001 => points_to_ao_indices(&point_lists::fw_001(profile).ao),
-        TestName::DRCS_001 => points_to_ao_indices(&point_lists::drcs_001(profile).ao),
-        TestName::DVW_001 => points_to_ao_indices(&point_lists::dvw_001(profile).ao),
-        TestName::APL_001 => points_to_ao_indices(&point_lists::apl_001(profile).ao),
-        TestName::CHG_001 => points_to_ao_indices(&point_lists::chg_001(profile).ao),
-        TestName::CCM_001 => points_to_ao_indices(&point_lists::ccm_001(profile).ao),
-        TestName::APR1_001 => points_to_ao_indices(&point_lists::apr1_001(profile).ao),
-        TestName::APR2_001 => points_to_ao_indices(&point_lists::apr2_001(profile).ao),
-        TestName::APR3_001 => points_to_ao_indices(&point_lists::apr3_001(profile).ao),
-        TestName::AGC_001 => points_to_ao_indices(&point_lists::agc_001(profile).ao),
-        TestName::APS_001 => points_to_ao_indices(&point_lists::aps_001(profile).ao),
-        TestName::VW_001 => points_to_ao_indices(&point_lists::vw_001(profile).ao),
-        TestName::FWC_001 => points_to_ao_indices(&point_lists::fwc_001(profile).ao),
-        TestName::CVAR_001 => points_to_ao_indices(&point_lists::cvar_001(profile).ao),
-        TestName::FPF_001 => points_to_ao_indices(&point_lists::fpf_001(profile).ao),
-        TestName::VV_001 => points_to_ao_indices(&point_lists::vv_001(profile).ao),
-        TestName::WV_001 => points_to_ao_indices(&point_lists::wv_001(profile).ao),
-        TestName::PFC_001 => points_to_ao_indices(&point_lists::pfc_001(profile).ao),
-        TestName::PSIG_001 => points_to_ao_indices(&point_lists::psig_001(profile).ao),
-        TestName::SCHED_001 => points_to_ao_indices(&point_lists::sched_001(profile).ao),
-        TestName::SCHED_002 => points_to_ao_indices(&point_lists::sched_002(profile).ao),
-    };
-
-    ao_uids
+    let points = points_for_test(test_id, profile);
+    points_to_ao_indices(&points.ao)
         .iter()
         .any(|index| ao_indices_in_profile.contains(index) && !is_multiplex_selector_ao(*index))
 }
 
+fn points_for_test(test_id: &TestName, profile: &ProfileIndex) -> point_lists::ConformancePoints {
+    match test_id {
+        TestName::MON_001 => point_lists::mon_001(profile),
+        TestName::RESIDUAL => point_lists::residual(profile),
+        TestName::ALARM_001 => point_lists::alarm_001(profile),
+        TestName::CONN_001 => point_lists::conn_001(profile),
+        TestName::SERV_001 => point_lists::serv_001(profile),
+        TestName::OP_001 => point_lists::op_001(profile),
+        TestName::CURVE_001 => point_lists::curve_001(profile),
+        TestName::CURVE_002 => point_lists::curve_002(profile),
+        TestName::CURVE_003 => point_lists::curve_003(profile),
+        TestName::VRT_001 => point_lists::vrt_001(profile),
+        TestName::FRT_001 => point_lists::frt_001(profile),
+        TestName::FW_001 => point_lists::fw_001(profile),
+        TestName::DRCS_001 => point_lists::drcs_001(profile),
+        TestName::DVW_001 => point_lists::dvw_001(profile),
+        TestName::APL_001 => point_lists::apl_001(profile),
+        TestName::CHG_001 => point_lists::chg_001(profile),
+        TestName::CCM_001 => point_lists::ccm_001(profile),
+        TestName::APR1_001 => point_lists::apr1_001(profile),
+        TestName::APR2_001 => point_lists::apr2_001(profile),
+        TestName::APR3_001 => point_lists::apr3_001(profile),
+        TestName::AGC_001 => point_lists::agc_001(profile),
+        TestName::APS_001 => point_lists::aps_001(profile),
+        TestName::VW_001 => point_lists::vw_001(profile),
+        TestName::FWC_001 => point_lists::fwc_001(profile),
+        TestName::CVAR_001 => point_lists::cvar_001(profile),
+        TestName::FPF_001 => point_lists::fpf_001(profile),
+        TestName::VV_001 => point_lists::vv_001(profile),
+        TestName::WV_001 => point_lists::wv_001(profile),
+        TestName::PFC_001 => point_lists::pfc_001(profile),
+        TestName::PSIG_001 => point_lists::psig_001(profile),
+        TestName::SCHED_001 => point_lists::sched_001(profile),
+        TestName::SCHED_002 => point_lists::sched_002(profile),
+    }
+}
+
 fn points_to_ao_indices(ao_points: &[AoPoint]) -> Vec<u16> {
     ao_points.iter().map(|point| point.point_index).collect()
+}
+
+pub fn configure_unsupported_expectations(
+    scenarios: &mut [Scenario],
+    profile: &Validated<PicsProfile>,
+    full_profile: &Validated<PicsProfile>,
+) -> Result<(), ValidationErrors> {
+    let unsupported_profile = crate::update_profile::update_profile(
+        &ScenarioId::Unsupported,
+        profile.clone(),
+        full_profile,
+    )?;
+    let unsupported_profile_index = ProfileIndex::from_profile(&unsupported_profile);
+    for scenario in scenarios
+        .iter_mut()
+        .filter(|scenario| scenario.id == "unsupported")
+    {
+        for test in &mut scenario.expected_tests {
+            let points = points_for_test(&test.test_id, &unsupported_profile_index);
+            let has_readback_checks = match test.test_id {
+                TestName::CURVE_001 | TestName::CURVE_002 | TestName::CURVE_003 => {
+                    !unsupported_profile.ai.curves.is_empty()
+                }
+                TestName::SCHED_001 => !unsupported_profile.ai.schedules_bc.is_empty(),
+                TestName::SCHED_002 => !unsupported_profile.ai.schedules.is_empty(),
+                _ => false,
+            };
+            test.should_pass = points.ai.is_empty()
+                && points.bi.is_empty()
+                && points.ao.is_empty()
+                && points.bo.is_empty()
+                && !has_readback_checks;
+            test.applicability_note = test
+                .should_pass
+                .then(|| "Unsupported check N/A: no unsupported points.".to_string());
+        }
+    }
+    Ok(())
 }
 
 /// Generate the full list of test scenarios with expected outcomes derived from the
@@ -335,15 +376,76 @@ mod tests {
     }
 
     #[test]
-    fn test_unsupported_all_fail() {
+    fn test_unsupported_full_profile_has_no_applicable_checks() {
         let profile = load_default_profile();
-        let scenarios = generate_scenarios(&profile);
+        let mut scenarios = generate_scenarios(&profile);
+        configure_unsupported_expectations(&mut scenarios, &profile, &profile)
+            .expect("configure unsupported expectations");
         let unsupported = scenarios.iter().find(|s| s.id == "unsupported").unwrap();
         assert!(
             !unsupported.expected_tests.is_empty(),
             "unsupported should have expected tests"
         );
-        assert!(unsupported.expected_tests.iter().all(|t| !t.should_pass));
+        assert!(unsupported.expected_tests.iter().all(|test| {
+            test.should_pass
+                && test.applicability_note.as_deref()
+                    == Some("Unsupported check N/A: no unsupported points.")
+        }));
+    }
+
+    #[test]
+    fn test_unsupported_expectations_cover_only_missing_groups() {
+        let full_profile = load_default_profile();
+        let mut profile = full_profile.clone().into_unvalidated();
+        let monitoring_index = common::uids::ai_uid::AiUid::Monitoring_DECP_EcpConnType as u16;
+        profile
+            .ai
+            .points
+            .retain(|point| point.point_index != monitoring_index);
+        profile.ao.points.retain(|point| point.point_index != 3);
+        profile.ai.curves.clear();
+        profile.ai.schedules_bc.clear();
+        profile.ai.schedules.clear();
+        let profile = profile.into_validated().expect("valid partial profile");
+        let original = generate_scenarios(&full_profile);
+        let mut scenarios = original.clone();
+        configure_unsupported_expectations(&mut scenarios, &profile, &full_profile)
+            .expect("configure unsupported expectations");
+        let unsupported = scenarios
+            .iter()
+            .find(|scenario| scenario.id == "unsupported")
+            .expect("unsupported scenario");
+        let failures: HashSet<_> = unsupported
+            .expected_tests
+            .iter()
+            .filter(|test| !test.should_pass)
+            .map(|test| test.test_id)
+            .collect();
+        assert_eq!(
+            failures,
+            HashSet::from([
+                TestName::MON_001,
+                TestName::RESIDUAL,
+                TestName::CURVE_001,
+                TestName::CURVE_002,
+                TestName::CURVE_003,
+                TestName::SCHED_001,
+                TestName::SCHED_002,
+            ])
+        );
+        for test in &unsupported.expected_tests {
+            assert_eq!(test.applicability_note.is_some(), test.should_pass);
+        }
+        assert_eq!(
+            scenarios
+                .iter()
+                .filter(|scenario| scenario.id != "unsupported")
+                .collect::<Vec<_>>(),
+            original
+                .iter()
+                .filter(|scenario| scenario.id != "unsupported")
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

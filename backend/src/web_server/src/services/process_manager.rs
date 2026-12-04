@@ -479,10 +479,15 @@ fn subprocess_log_level(output_line: &str) -> Option<&str> {
 }
 
 fn log_subprocess_output(source: &str, stream_name: &str, output_line: &str) {
-    let log_level = subprocess_log_level(output_line);
     let log_message = format_args!("[{source} {stream_name}] {output_line}");
+    // These machine-readable results can contain thousands of point checks.
+    // Keep the raw payload in the debug log, not on the console.
+    if output_line.starts_with(CONFORMANCE_PREFIX) {
+        debug!("{log_message}");
+        return;
+    }
 
-    match log_level {
+    match subprocess_log_level(output_line) {
         Some("ERROR") => error!("{log_message}"),
         Some("WARN") => warn!("{log_message}"),
         Some("DEBUG") => debug!("{log_message}"),
@@ -572,7 +577,7 @@ async fn stream_output<R: tokio::io::AsyncRead + Unpin>(
                         // Check for conformance event prefix
                         if !skip_conformance {
                             if let Some(json_str) = clean.strip_prefix(CONFORMANCE_PREFIX) {
-                                info!(
+                                debug!(
                                     job_id = %job_id,
                                     source = %source,
                                     "stream_output: found MESA_CONFORMANCE_EVENT, parsing JSON"

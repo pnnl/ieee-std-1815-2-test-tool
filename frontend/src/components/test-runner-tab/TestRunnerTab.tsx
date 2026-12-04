@@ -128,10 +128,11 @@ function TestRunnerTab({
     }
   }, [logs])
 
-  // Fetch scenarios from API on mount
   useEffect(() => {
-    fetchScenarios()
+    let cancelled = false
+    fetchScenarios(profileData)
       .then((fetched) => {
+        if (cancelled) return
         setScenarios(fetched)
         setEnabledScenarios((prev) => {
           const defaults = Object.fromEntries(fetched.map((s) => [s.id, true]))
@@ -139,12 +140,16 @@ function TestRunnerTab({
         })
       })
       .catch((error) => {
+        if (cancelled) return
         toast.error(
           'Failed to load scenarios: ' +
             (error instanceof Error ? error.message : 'Unknown error'),
         )
       })
-  }, [])
+    return () => {
+      cancelled = true
+    }
+  }, [profileData])
 
   // Cleanup on unmount
   useEffect(() => {

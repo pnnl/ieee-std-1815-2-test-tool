@@ -434,6 +434,40 @@
             }
           }
         }
+      },
+      "post": {
+        "tags": [
+          "scenarios"
+        ],
+        "operationId": "scenarios_for_profile",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PicsProfile"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Conformance test scenarios for the submitted profile",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Scenario"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid profile or unsupported scenario configuration"
+          }
+        }
       }
     }
   },

@@ -37,6 +37,7 @@ use crate::services::job_service::JobService;
         crate::routes::enums::get_enums,
         crate::routes::health::health_check,
         crate::routes::scenarios::list_scenarios,
+        crate::routes::scenarios::scenarios_for_profile,
         crate::routes::jobs::create_job,
         crate::routes::jobs::delete_job,
         // NOTE: jobs::job_events is intentionally absent. The SSE handler

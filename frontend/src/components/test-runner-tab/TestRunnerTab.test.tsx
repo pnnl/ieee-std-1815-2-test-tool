@@ -192,6 +192,22 @@ afterEach(() => {
 })
 
 describe('TestRunnerTab log action buttons', () => {
+  it('refreshes scenario expectations for the loaded profile', async () => {
+    const { rerender } = render(
+      <TestRunnerTab profileData={fakeProfile} preferences={fakePreferences} />,
+    )
+    await waitFor(() => {
+      expect(fetchScenarios).toHaveBeenLastCalledWith(fakeProfile)
+    })
+    const profile = { ...fakeProfile, AI: { ...fakeProfile.AI, points: [] } }
+    rerender(
+      <TestRunnerTab profileData={profile} preferences={fakePreferences} />,
+    )
+    await waitFor(() => {
+      expect(fetchScenarios).toHaveBeenLastCalledWith(profile)
+    })
+  })
+
   it('Copy Logs button is disabled when there are no logs', async () => {
     render(
       <TestRunnerTab profileData={fakeProfile} preferences={fakePreferences} />,
