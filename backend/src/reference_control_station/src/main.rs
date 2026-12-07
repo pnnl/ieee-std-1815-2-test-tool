@@ -5,6 +5,7 @@ mod conformance;
 mod control_loop;
 mod data_handlers;
 mod data_record;
+mod outstation_io;
 mod state;
 
 use std::collections::{HashMap, HashSet};
@@ -14,44 +15,13 @@ use std::time::Duration;
 use clap::Parser;
 use common::conformance_testing::logging::ConformanceTrackingLayer;
 use common::profile::PicsProfile;
-use dnp3::app::ConnectStrategy;
-use dnp3::link::{EndpointAddress, LinkErrorMode};
+use dnp3::link::EndpointAddress;
 use dnp3::master::*;
-use dnp3::tcp::*;
 use tracing_subscriber::prelude::*;
 
-use dnp3::app::{Listener, MaybeAsync};
-use dnp3::tcp::ClientState;
-
-use crate::config::{
-    AppConfig, DatabasesConfig, Dnp3Config, LoggingConfig, ReconnectConfig, StartupConfig,
-};
-use crate::data_handlers::RefReadHandler;
+use crate::config::{AppConfig, DatabasesConfig, Dnp3Config};
+use crate::outstation_io::create_outstation_association;
 use crate::state::ControlStationState;
-
-/// Logs TCP client connection state changes so the test runner can see progress.
-struct ClientStateListener;
-
-impl Listener<ClientState> for ClientStateListener {
-    fn update(&mut self, value: ClientState) -> MaybeAsync<()> {
-        match value {
-            ClientState::Connecting => tracing::info!("TCP: connecting to outstation..."),
-            ClientState::Connected => tracing::info!("TCP: connected to outstation"),
-            ClientState::WaitAfterFailedConnect(d) => {
-                tracing::warn!(
-                    "TCP: connection failed, retrying in {:.1}s",
-                    d.as_secs_f32()
-                )
-            }
-            ClientState::WaitAfterDisconnect(d) => {
-                tracing::warn!("TCP: disconnected, reconnecting in {:.1}s", d.as_secs_f32())
-            }
-            ClientState::Disabled => tracing::info!("TCP: channel disabled"),
-            ClientState::Shutdown => tracing::info!("TCP: channel shut down"),
-        }
-        MaybeAsync::ready(())
-    }
-}
 
 /// MESA DNP3 Reference Control Station for IEEE 1815.2
 #[derive(Parser, Debug)]
@@ -66,9 +36,6 @@ struct CliArgs {
     /// DNP3 address of this control station (master).
     #[arg(long, default_value_t = 1)]
     control_station_address: u16,
-    /// DNP3 address of the outstation.
-    #[arg(long, default_value_t = 1024)]
-    outstation_address: u16,
     /// PICS profile path.
     #[arg(long)]
     profile: String,
@@ -79,18 +46,6 @@ struct CliArgs {
     #[arg(long, default_value_t = 10)]
     control_loop_interval: u64,
 }
-
-/// AssociationHandler implementation.
-#[derive(Copy, Clone)]
-struct RefAssociationHandler;
-
-impl AssociationHandler for RefAssociationHandler {}
-
-/// AssociationInformation implementation.
-#[derive(Copy, Clone)]
-struct RefAssociationInformation;
-
-impl AssociationInformation for RefAssociationInformation {}
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -124,25 +79,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let app_config = AppConfig {
         dnp3: Dnp3Config {
-            control_station_address: args.control_station_address,
-            outstation_address: args.outstation_address,
-            remote_address: format!("{}:{}", args.outstation_ip, args.outstation_port),
+            control_station_dnp3_address: args.control_station_address,
+            outstation_web_host: format!("{}:{}", args.outstation_ip, args.outstation_port),
         },
-        logging: LoggingConfig::default(),
-        startup: StartupConfig::default(),
         poll_schedules: Vec::new(),
-        reconnect: ReconnectConfig::default(),
         profile_path: args.profile.clone(),
         databases: DatabasesConfig::default(),
         control_loop_interval_secs: args.control_loop_interval,
     };
 
-    let control_station_address = EndpointAddress::try_new(app_config.dnp3.control_station_address)
-        .map_err(|e| format!("invalid control station address: {e}"))?;
-    let outstation_address = EndpointAddress::try_new(app_config.dnp3.outstation_address)
-        .map_err(|e| format!("invalid outstation address: {e}"))?;
-
-    let remote_address = app_config.dnp3.remote_address.clone();
+    let control_station_dnp3_address =
+        EndpointAddress::try_new(app_config.dnp3.control_station_dnp3_address)
+            .map_err(|e| format!("invalid control station address: {e}"))?;
 
     // Load profile
     let profile = {
@@ -152,18 +100,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let p = PicsProfile::into_validated(
             serde_json::from_str(&content).map_err(|e| format!("failed to parse profile: {e}"))?,
         )?;
-        tracing::info!(
-            "Profile loaded: {} BI, {} BO, {} AI, {} AO base points",
-            p.bi.points.len(),
-            p.bo.points.len(),
-            p.ai.points.len(),
-            p.ao.points.len(),
-        );
         Arc::new(p)
     };
-
-    // Open data file if configured
-    let data_writer = data_record::open_data_file(&app_config.logging.data_file);
 
     // Build curve/schedule databases from profile with configured capacity
     let mut app_config = app_config;
@@ -205,73 +143,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let config = &app_config;
 
-    // Build association config from TOML startup settings
-    let disable_unsol = if config.startup.disable_unsolicited {
-        EventClasses::all()
-    } else {
-        EventClasses::none()
-    };
-
-    let enable_unsol = if config.startup.enable_unsolicited {
-        EventClasses::all()
-    } else {
-        EventClasses::none()
-    };
-
-    let integrity_classes = if config.startup.integrity_poll {
-        Classes::all()
-    } else {
-        Classes::none()
-    };
-
-    let mut assoc_config = AssociationConfig::new(
-        disable_unsol,
-        enable_unsol,
-        integrity_classes,
-        EventClasses::none(),
-    );
-
-    // Configure auto time sync
-    if config.startup.auto_time_sync {
-        let procedure = match config.startup.time_sync_procedure.as_str() {
-            "non_lan" => TimeSyncProcedure::NonLan,
-            "lan" => TimeSyncProcedure::Lan,
-            _ => return Err("invalid time_sync_procedure: must be 'lan' or 'non_lan'".into()),
-        };
-        assoc_config.auto_time_sync = Some(procedure);
-    }
-
-    assoc_config.keep_alive_timeout = Some(Duration::from_secs(60));
-
-    // Create connect strategy from reconnect config
-    let connect_strategy = ConnectStrategy::new(
-        Duration::from_millis(config.reconnect.min_delay_ms),
-        Duration::from_millis(config.reconnect.max_delay_ms),
-        Duration::from_millis(config.reconnect.reconnect_delay_ms),
-    );
-
     // Create control station channel config
-    let channel_config = MasterChannelConfig::new(control_station_address);
+    let outstation_host = app_config.dnp3.outstation_web_host.clone();
 
-    // Create TCP client channel
-    let mut channel = spawn_master_tcp_client(
-        LinkErrorMode::Close,
-        channel_config,
-        EndpointList::new(remote_address.clone(), &[]),
-        connect_strategy,
-        Box::new(ClientStateListener),
-    );
-
-    // Add association
-    let mut association = channel
-        .add_association(
-            outstation_address,
-            assoc_config,
-            RefReadHandler::boxed(control_station_state.clone(), data_writer),
-            Box::new(RefAssociationHandler),
-            Box::new(RefAssociationInformation),
-        )
-        .await?;
+    let mut association = create_outstation_association(
+        control_station_state.clone(),
+        control_station_dnp3_address,
+        outstation_host,
+    )
+    .await;
 
     // Add configured polls
     let mut poll_handles = Vec::new();
@@ -285,16 +165,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await?;
         poll_handles.push(poll);
     }
-
-    // Enable communications
-    channel.enable().await?;
-
-    tracing::info!(
-        "Control station configured: address={}, outstation={}, remote={}",
-        config.dnp3.control_station_address,
-        config.dnp3.outstation_address,
-        remote_address
-    );
 
     // Notify used by the stdin handler to trigger an immediate control-loop cycle
     // after each `new_scenario` command instead of waiting for the next timer tick.
@@ -398,7 +268,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Run until interrupted.
     // Note: these must be kept alive (not dropped) so the background control station task keeps running.
     // `let _ = x` in Rust drops immediately; `let _guards = x` keeps alive until end of scope.
-    let _guards = (association, poll_handles, channel, control_loop_handle);
+    let _guards = (association, poll_handles, control_loop_handle);
     std::future::pending::<()>().await;
 
     Ok(())

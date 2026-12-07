@@ -8,25 +8,20 @@ use dnp3::app::measurement::*;
 use dnp3::app::{MaybeAsync, QualifierCode, ResponseHeader, Variation};
 use dnp3::master::{HeaderInfo, ReadHandler, ReadType};
 
-use crate::data_record::{DataRecord, DataRecordWriter};
+use crate::data_record::DataRecord;
 use crate::state::ControlStationState;
 
 /// ReadHandler implementation for the reference control station.
 pub(crate) struct RefReadHandler {
     state: Arc<ControlStationState>,
-    data_writer: Option<DataRecordWriter>,
     current_read_type: ReadType,
 }
 
 impl RefReadHandler {
     /// Create a new boxed read handler.
-    pub fn boxed(
-        state: Arc<ControlStationState>,
-        data_writer: Option<DataRecordWriter>,
-    ) -> Box<dyn ReadHandler> {
+    pub fn boxed(state: Arc<ControlStationState>) -> Box<dyn ReadHandler> {
         Box::new(Self {
             state,
-            data_writer,
             current_read_type: ReadType::SinglePoll,
         })
     }
@@ -41,10 +36,6 @@ impl RefReadHandler {
     }
 
     fn write_record(&self, record: &DataRecord) {
-        if let Some(ref writer) = self.data_writer {
-            writer.write(record);
-        }
-
         let json_value = serde_json::to_value(record).unwrap_or_default();
 
         // Store latest value
@@ -236,7 +227,7 @@ impl RefReadHandler {
                     );
                 } else {
                     tracing::warn!(
-                        "Control station received out-of-range curve selector AI{ai_index} = {curve_number} from outstation"
+                        "Outstation selected curve {curve_number} (AI{ai_index}), but that entry does not exist on the control station. Ignoring selection."
                     );
                 }
             } else if db

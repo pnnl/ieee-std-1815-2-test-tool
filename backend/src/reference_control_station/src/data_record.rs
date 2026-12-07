@@ -1,9 +1,4 @@
 //! DataRecord type and JSONL writer for measurement output.
-
-use std::fs::File;
-use std::io::Write;
-use std::sync::Mutex;
-
 use chrono::Utc;
 use dnp3::app::measurement::Time;
 use serde::Serialize;
@@ -91,52 +86,6 @@ impl DataRecord {
                 (Some(ts.raw_value()), Some("unsynchronized".to_string()))
             }
             None => (None, None),
-        }
-    }
-}
-
-/// Writes [`DataRecord`] values as newline-delimited JSON to an output file.
-pub(crate) struct DataRecordWriter {
-    file: Mutex<File>,
-}
-
-impl DataRecordWriter {
-    /// Serialize `record` to JSON and append it as a line to the output file.
-    pub(crate) fn write(&self, record: &DataRecord) {
-        let line = match serde_json::to_string(record) {
-            Ok(line) => line,
-            Err(e) => {
-                tracing::error!("Failed to serialize data record: {e}");
-                return;
-            }
-        };
-        let mut file = self.file.lock().unwrap();
-        if let Err(e) = writeln!(file, "{line}") {
-            tracing::error!("Failed to write data record to file: {e}");
-        } else if let Err(e) = file.flush() {
-            tracing::error!("Failed to flush data file: {e}");
-        }
-    }
-}
-
-/// Open a JSONL file for appending and return a [`DataRecordWriter`].
-///
-/// Returns `None` if `path` is empty or the file cannot be opened.
-pub(crate) fn open_data_file(path: &str) -> Option<DataRecordWriter> {
-    if path.is_empty() {
-        return None;
-    }
-    match std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        Ok(file) => Some(DataRecordWriter {
-            file: Mutex::new(file),
-        }),
-        Err(e) => {
-            tracing::error!("Failed to open data file '{path}': {e}");
-            None
         }
     }
 }
