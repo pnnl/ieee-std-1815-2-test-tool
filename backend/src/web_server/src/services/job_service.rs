@@ -149,6 +149,25 @@ impl JobService {
         self.jobs.lock().await.len()
     }
 
+    pub fn scenarios_for_profile(
+        &self,
+        profile: &Validated<PicsProfile>,
+    ) -> Result<Vec<Scenario>, String> {
+        let mut scenarios = self.scenarios.as_ref().clone();
+        scenario_generator::configure_bounds_expectations(&mut scenarios, profile);
+        if let Some(full_profile) = &self.full_profile {
+            scenario_generator::configure_unsupported_expectations(
+                &mut scenarios,
+                profile,
+                full_profile,
+            )
+            .map_err(|error| {
+                format!("Failed to determine unsupported test applicability: {error}")
+            })?;
+        }
+        Ok(scenarios)
+    }
+
     /// Create a new job that spawns outstation and/or control station as child processes.
     ///
     /// Returns the job_id immediately. Process management (compilation, spawning,
@@ -208,6 +227,7 @@ impl JobService {
             format!("Failed to prepare base profile for scenarios: {e}")
         })?;
         request.profile = serde_json::to_value(&base_profile).unwrap();
+        let scenarios = Arc::new(self.scenarios_for_profile(&base_profile)?);
 
         // self.profile_dir defaults to std::env::temp_dir(), the OS temp
         // directory, unlike the hardcoded "/tmp" this replaces which does
@@ -262,7 +282,6 @@ impl JobService {
 
         // Spawn background task for all process management
         let jobs = self.jobs.clone();
-        let scenarios = self.scenarios.clone();
         let job_id_bg = job_id.clone();
         let full_profile = self.full_profile.clone();
         let compile_runner = self.compile_runner.clone();

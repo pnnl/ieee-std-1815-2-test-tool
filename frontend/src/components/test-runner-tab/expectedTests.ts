@@ -145,4 +145,8 @@ export const testNameToControlModeTest = {
     implemented: ImplementationStatus.PartiallyImplemented,
     displayName: 'Scheduling',
   },
+  RESIDUAL: {
+    implemented: ImplementationStatus.Implemented,
+    displayName: 'Points not covered by other tests',
+  },
 } as const satisfies Record<string, ControlModeTestMetadata>

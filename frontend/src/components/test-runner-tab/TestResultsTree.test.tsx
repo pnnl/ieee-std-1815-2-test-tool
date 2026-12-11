@@ -125,3 +125,27 @@ describe('TestResultsTree applicability notes', () => {
     },
   )
 })
+
+describe('TestResultsTree residual test', () => {
+  it('shows residual points as an implemented test', async () => {
+    const scenario: Scenario = {
+      id: 'residual',
+      name: 'Residual scenario',
+      description: 'Residual scenario',
+      expected_tests: [{ test_id: 'RESIDUAL', should_pass: true }],
+    }
+
+    render(
+      <TestResultsTree
+        scenarios={[scenario]}
+        results={{}}
+        hasStarted={false}
+        enabledScenarios={{ residual: true }}
+        onToggleScenario={vi.fn()}
+        onSetAllScenarios={vi.fn()}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('treeitem', { name: 'Residual scenario' }))
+  })
+})

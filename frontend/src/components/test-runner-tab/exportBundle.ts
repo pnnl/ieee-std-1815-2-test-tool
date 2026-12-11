@@ -153,7 +153,7 @@ export function buildResultsJson(input: BundleInput): ResultsJsonDoc {
         display_name: testNameToControlModeTest[expected.test_id].displayName,
         passed: passedValue,
         expected_to_pass: expected.should_pass,
-        applicability_note: expected.applicability_note,
+        applicability_note: expected.applicability_note ?? undefined,
         outcome,
         timestamp: result?.timestamp,
         comments: result?.comments ?? [],

@@ -37,6 +37,7 @@ use crate::services::job_service::JobService;
         crate::routes::enums::get_enums,
         crate::routes::health::health_check,
         crate::routes::scenarios::list_scenarios,
+        crate::routes::scenarios::scenarios_for_profile,
         crate::routes::jobs::create_job,
         crate::routes::jobs::delete_job,
         // NOTE: jobs::job_events is intentionally absent. The SSE handler
@@ -58,6 +59,7 @@ use crate::services::job_service::JobService;
         crate::routes::health::HealthResponse,
         scenario_generator::Scenario,
         scenario_generator::ExpectedTest,
+        common::conformance_testing::message_structure::ConformanceCheck,
         crate::models::job::ControlStationConfig,
         crate::models::job::OutstationConfig,
         crate::models::job::DeviceUnderTest,
