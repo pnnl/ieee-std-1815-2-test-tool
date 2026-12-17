@@ -1,26 +1,115 @@
 //! Shared UID point lists for conformance tests.
 //!
-//! Each function returns a [`ConformancePoints`] struct containing the static UID slices
+//! Each function returns a [`ConformancePoints`] struct containing the points
 //! required for a given conformance test. Both the reference control station and the
 //! reference outstation call these functions so the point lists stay in one place.
 
+use std::collections::HashSet;
+
+use crate::profile::{AiPoint, AoPoint, BiPoint, BoPoint, ProfileIndex};
 use crate::uids::{ai_uid::AiUid, ao_uid::AoUid, bi_uid::BiUid, bo_uid::BoUid};
 
-/// The set of UID slices required for a single conformance test.
+/// The points required for a single conformance test.
+#[derive(Debug, Default, PartialEq)]
 pub struct ConformancePoints {
-    /// Analog input UIDs required for this test.
-    pub ai: &'static [AiUid],
-    /// Binary input UIDs required for this test.
-    pub bi: &'static [BiUid],
-    /// Analog output UIDs required for this test.
-    pub ao: &'static [AoUid],
-    /// Binary output UIDs required for this test.
-    pub bo: &'static [BoUid],
+    pub ai: Vec<AiPoint>,
+    pub bi: Vec<BiPoint>,
+    pub ao: Vec<AoPoint>,
+    pub bo: Vec<BoPoint>,
+}
+
+macro_rules! conformance_points {
+    ($profile:expr; ai: $ai:expr, bi: $bi:expr, ao: $ao:expr, bo: $bo:expr $(,)?) => {{
+        let ai: &[AiUid] = $ai;
+        let bi: &[BiUid] = $bi;
+        let ao: &[AoUid] = $ao;
+        let bo: &[BoUid] = $bo;
+        ConformancePoints {
+            ai: ai
+                .iter()
+                .filter_map(|uid| $profile.ai_points.get(&(*uid as u16)).cloned())
+                .collect(),
+            bi: bi
+                .iter()
+                .filter_map(|uid| $profile.bi_points.get(&(*uid as u16)).cloned())
+                .collect(),
+            ao: ao
+                .iter()
+                .filter_map(|uid| $profile.ao_points.get(&(*uid as u16)).cloned())
+                .collect(),
+            bo: bo
+                .iter()
+                .filter_map(|uid| $profile.bo_points.get(&(*uid as u16)).cloned())
+                .collect(),
+        }
+    }};
+}
+
+/// Calculate the uncovered points in the loaded profile.
+pub fn residual(profile: &ProfileIndex) -> ConformancePoints {
+    let lists = [
+        mon_001(profile),
+        alarm_001(profile),
+        conn_001(profile),
+        serv_001(profile),
+        op_001(profile),
+        curve_001(profile),
+        curve_002(profile),
+        curve_003(profile),
+        vrt_001(profile),
+        frt_001(profile),
+        fw_001(profile),
+        drcs_001(profile),
+        dvw_001(profile),
+        apl_001(profile),
+        chg_001(profile),
+        ccm_001(profile),
+        apr1_001(profile),
+        apr2_001(profile),
+        apr3_001(profile),
+        agc_001(profile),
+        aps_001(profile),
+        vw_001(profile),
+        fwc_001(profile),
+        cvar_001(profile),
+        fpf_001(profile),
+        vv_001(profile),
+        wv_001(profile),
+        pfc_001(profile),
+        psig_001(profile),
+        sched_001(profile),
+        sched_002(profile),
+    ];
+
+    macro_rules! uncovered {
+        ($field:ident, $points:ident) => {{
+            let covered: HashSet<u16> = lists
+                .iter()
+                .flat_map(|list| list.$field.iter().map(|point| point.point_index))
+                .collect();
+            let mut residual: Vec<_> = profile
+                .$points
+                .iter()
+                .filter(|(index, _)| !covered.contains(index))
+                .map(|(_, point)| point.clone())
+                .collect();
+            residual.sort_unstable_by_key(|point| point.point_index);
+            residual
+        }};
+    }
+
+    ConformancePoints {
+        ai: uncovered!(ai, ai_points),
+        bi: uncovered!(bi, bi_points),
+        ao: uncovered!(ao, ao_points),
+        bo: uncovered!(bo, bo_points),
+    }
 }
 
 /// Point list for the MON-001 (Monitoring) conformance test.
-pub fn mon_001() -> ConformancePoints {
-    ConformancePoints {
+pub fn mon_001(profile: &ProfileIndex) -> ConformancePoints {
+    conformance_points! {
+        profile;
         ai: &[
             AiUid::Monitoring_DECP_EcpConnType,
             AiUid::Monitoring_DECP_PhsConnTyp,
@@ -54,8 +143,9 @@ pub fn mon_001() -> ConformancePoints {
 }
 
 /// Point list for the ALARM-001 conformance test.
-pub fn alarm_001() -> ConformancePoints {
-    ConformancePoints {
+pub fn alarm_001(profile: &ProfileIndex) -> ConformancePoints {
+    conformance_points! {
+        profile;
         ai: &[],
         bi: &[
             BiUid::Alarm_LCCH1_ChLiv,
@@ -87,18 +177,20 @@ pub fn alarm_001() -> ConformancePoints {
 }
 
 /// Point list for the CONN-001 (Connect) conformance test.
-pub fn conn_001() -> ConformancePoints {
-    ConformancePoints {
+pub fn conn_001(profile: &ProfileIndex) -> ConformancePoints {
+    conformance_points! {
+        profile;
         ai: &[AiUid::Connect_DCTE3_WinTms, AiUid::Connect_DCTE3_RvrtTms],
         bi: &[BiUid::Monitoring_CSWI_Pos_1, BiUid::Monitoring_CSWI_Pos_2],
-        ao: &[],
-        bo: &[],
+        ao: &[AoUid::Connect_DCTE3_WinTms, AoUid::Connect_DCTE3_RvrtTms],
+        bo: &[BoUid::Monitoring_CSWI_Pos],
     }
 }
 
 /// Point list for the SERV-001 (Return to Service / Enter Service) conformance test.
-pub fn serv_001() -> ConformancePoints {
-    ConformancePoints {
+pub fn serv_001(profile: &ProfileIndex) -> ConformancePoints {
+    conformance_points! {
+        profile;
         ai: &[
             AiUid::Return_to_Service_DCTE1_VHiLim,
             AiUid::Return_to_Service_DCTE1_VLoLim,
@@ -119,14 +211,30 @@ pub fn serv_001() -> ConformancePoints {
             BiUid::Enter_Service_DGEN_PrmConn,
             BiUid::Enter_Service_DGEN_PrmDscon,
         ],
-        ao: &[],
-        bo: &[],
+        ao: &[
+            AoUid::Return_to_Service_DCTE1_VHiLim,
+            AoUid::Return_to_Service_DCTE1_VLoLim,
+            AoUid::Return_to_Service_DCTE1_HzHiLim,
+            AoUid::Return_to_Service_DCTE1_HzLoLim,
+            AoUid::Return_to_Service_DCTE1_RtnDlyTmms,
+            AoUid::Return_to_Service_DCTE1_WinTms,
+            AoUid::Return_to_Service_DCTE1_RtnRmpTmms,
+            AoUid::Cease_DCTE2_WinTms,
+            AoUid::Cease_DCTE2_RmpTms,
+            AoUid::Cease_DCTE2_RvrtTms,
+        ],
+        bo: &[
+            BoUid::State_DCTE_CeaEgzReqCtl_1,
+            BoUid::Enter_Service_DGEN_PrmConn,
+            BoUid::Enter_Service_DGEN_PrmDscon,
+        ],
     }
 }
 
 /// Point list for the OP-001 (Operational State) conformance test.
-pub fn op_001() -> ConformancePoints {
-    ConformancePoints {
+pub fn op_001(profile: &ProfileIndex) -> ConformancePoints {
+    conformance_points! {
+        profile;
         ai: &[],
         bi: &[
             BiUid::State_DGEN_DEROpSt_disconnectedandinmaintenance,
@@ -134,6 +242,7 @@ pub fn op_001() -> ConformancePoints {
             BiUid::State_DCTE_CeaEgzReqSt_6,
             BiUid::State_DCTE_CeaEgzReqSt_3,
             BiUid::State_DGEN_DEROpSt_synchronizing,
+            BiUid::State_DGEN_DEROpSt_onbutdisconnectedandnotready,
             BiUid::Enter_Service_DGEN_PrmConn,
             BiUid::Enter_Service_DGEN_PrmDscon,
             BiUid::Monitoring_DGEN_DEROpSt_running,
@@ -148,9 +257,10 @@ pub fn op_001() -> ConformancePoints {
 }
 
 /// Point list for the CURVE-001 conformance test.
-pub fn curve_001() -> ConformancePoints {
-    ConformancePoints {
-        ai: &[],
+pub fn curve_001(profile: &ProfileIndex) -> ConformancePoints {
+    conformance_points! {
+        profile;
+        ai: &[AiUid::Curve_DGSMn_InCrv],
         bi: &[BiUid::Curve_MESA_CrvRef],
         ao: &[AoUid::Curve_DGSMn_InCrv],
         bo: &[],
@@ -158,9 +268,10 @@ pub fn curve_001() -> ConformancePoints {
 }
 
 /// Point list for the CURVE-002 conformance test.
-pub fn curve_002() -> ConformancePoints {
-    ConformancePoints {
-        ai: &[],
+pub fn curve_002(profile: &ProfileIndex) -> ConformancePoints {
+    conformance_points! {
+        profile;
+        ai: &[AiUid::Curve_DGSMn_InCrv],
         bi: &[BiUid::Curve_MESA_CrvRef],
         ao: &[AoUid::Curve_DGSMn_InCrv],
         bo: &[],
@@ -168,9 +279,10 @@ pub fn curve_002() -> ConformancePoints {
 }
 
 /// Point list for the CURVE-003 conformance test.
-pub fn curve_003() -> ConformancePoints {
-    ConformancePoints {
-        ai: &[],
+pub fn curve_003(profile: &ProfileIndex) -> ConformancePoints {
+    conformance_points! {
+        profile;
+        ai: &[AiUid::Curve_DGSMn_InCrv],
         bi: &[BiUid::Curve_MESA_CrvRef],
         ao: &[AoUid::Curve_DGSMn_InCrv],
         bo: &[],
@@ -178,8 +290,9 @@ pub fn curve_003() -> ConformancePoints {
 }
 
 /// Point list for the VRT-001 (Volt Ride-Through) conformance test.
-pub fn vrt_001() -> ConformancePoints {
-    ConformancePoints {
+pub fn vrt_001(profile: &ProfileIndex) -> ConformancePoints {
+    conformance_points! {
+        profile;
         ai: &[
             AiUid::Volt_Ride_Through_DHVT_EcpRef,
             AiUid::Volt_Ride_Through_DHVT_MMXN_Vol,
@@ -189,14 +302,21 @@ pub fn vrt_001() -> ConformancePoints {
             AiUid::Volt_Ride_Through_DLVT_PTUV2_BlkRef,
         ],
         bi: &[BiUid::Volt_Ride_Through_DHVT_Mod],
-        ao: &[],
-        bo: &[],
+        ao: &[
+            AoUid::Volt_Ride_Through_DHVT_EcpRef,
+            AoUid::Volt_Ride_Through_DHVT_PTOV1_BlkRef,
+            AoUid::Volt_Ride_Through_DLVT_PTUV1_BlkRef,
+            AoUid::Volt_Ride_Through_DHVT_PTOV2_BlkRef,
+            AoUid::Volt_Ride_Through_DLVT_PTUV2_BlkRef,
+        ],
+        bo: &[BoUid::Volt_Ride_Through_DHVT_Mod],
     }
 }
 
 /// Point list for the FRT-001 (Freq Ride-Through) conformance test.
-pub fn frt_001() -> ConformancePoints {
-    ConformancePoints {
+pub fn frt_001(profile: &ProfileIndex) -> ConformancePoints {
+    conformance_points! {
+        profile;
         ai: &[
             AiUid::Freq_Ride_Through_DHFT_EcpRef,
             AiUid::Freq_Ride_Through_DHFT_MMXU_Hz,
@@ -206,14 +326,21 @@ pub fn frt_001() -> ConformancePoints {
             AiUid::Freq_Ride_Through_DLFT_PTUF2_BlkRef,
         ],
         bi: &[BiUid::Freq_Ride_Through_DHFT_Mod],
-        ao: &[],
-        bo: &[],
+        ao: &[
+            AoUid::Freq_Ride_Through_DHFT_EcpRef,
+            AoUid::Freq_Ride_Through_DHFT_PTOF1_BlkRef,
+            AoUid::Freq_Ride_Through_DLFT_PTUF1_BlkRef,
+            AoUid::Freq_Ride_Through_DHFT_PTOF2_BlkRef,
+            AoUid::Freq_Ride_Through_DLFT_PTUF2_BlkRef,
+        ],
+        bo: &[BoUid::Freq_Ride_Through_DHFT_Mod],
     }
 }
 
 /// Point list for the FW-001 (Freq-Watt) conformance test.
-pub fn fw_001() -> ConformancePoints {
-    ConformancePoints {
+pub fn fw_001(profile: &ProfileIndex) -> ConformancePoints {
+    conformance_points! {
+        profile;
         ai: &[
             AiUid::Freq_Watt_DHFW1_ModPrio,
             AiUid::Freq_Watt_DHFW1_WinTms,
@@ -244,18 +371,49 @@ pub fn fw_001() -> ConformancePoints {
             AiUid::Freq_Watt_DHFW1_SocUseMaxPct,
         ],
         bi: &[
-            BiUid::Freq_Ride_Through_DHFT_Mod,
+            BiUid::Freq_Watt_DHFW1_Mod,
             BiUid::Freq_Watt_DHFW_HysEna,
             BiUid::Freq_Watt_DHFW_SnptEna,
         ],
-        ao: &[],
-        bo: &[],
+        ao: &[
+            AoUid::Freq_Watt_DHFW1_ModPrio,
+            AoUid::Freq_Watt_DHFW1_WinTms,
+            AoUid::Freq_Watt_DHFW1_RmpTms,
+            AoUid::Freq_Watt_DHFW1_RvrtTms,
+            AoUid::Freq_Watt_DHFW1_EcpRef,
+            AoUid::Freq_Watt_DHFW1_HzStr,
+            AoUid::Freq_Watt_DHFW1_HzStop,
+            AoUid::Freq_Watt_DHFW1_WGra,
+            AoUid::Freq_Watt_DHFW1_WChaGra,
+            AoUid::Freq_Watt_DLFW1_HzStr,
+            AoUid::Freq_Watt_DLFW1_HzStop,
+            AoUid::Freq_Watt_DLFW1_WGra,
+            AoUid::Freq_Watt_DLFW1_WChaGra,
+            AoUid::Freq_Watt_DHFW1_ActStrDlTmms,
+            AoUid::Freq_Watt_DHFW1_ActStopDlTmms,
+            AoUid::Freq_Watt_DHFW1_OplTmsMax_1,
+            AoUid::Freq_Watt_DHFW1_OplTmsMax_2,
+            AoUid::Freq_Watt_DHFW1_DschRpuRte,
+            AoUid::Freq_Watt_DHFW1_DschRpdRte,
+            AoUid::Freq_Watt_DHFW1_ChaRpuRte,
+            AoUid::Freq_Watt_DHFW1_ChaRpdRte,
+            AoUid::Freq_Watt_DHFW1_RtnRmpRte,
+            AoUid::Freq_Watt_DLFW1_RtnRmpRte,
+            AoUid::Freq_Watt_DHFW1_SocUseMin,
+            AoUid::Freq_Watt_DHFW1_SocUseMax,
+        ],
+        bo: &[
+            BoUid::Freq_Watt_DHFW_HysEna,
+            BoUid::Freq_Watt_DHFW_SnptEna,
+            BoUid::Freq_Watt_DHFW1_Mod,
+        ],
     }
 }
 
 /// Point list for the DRCS-001 (Dynamic Reactive Current Support) conformance test.
-pub fn drcs_001() -> ConformancePoints {
-    ConformancePoints {
+pub fn drcs_001(profile: &ProfileIndex) -> ConformancePoints {
+    conformance_points! {
+        profile;
         ai: &[
             AiUid::Dyn_React_Curr_Supp_DRGS_ModPrio,
             AiUid::Dyn_React_Curr_Supp_DRGS_WinTms,
@@ -276,15 +434,38 @@ pub fn drcs_001() -> ConformancePoints {
             AiUid::Dyn_React_Curr_Supp_DRGS_HoldTmms,
             AiUid::Dyn_React_Curr_Supp_DRGS_ReqA,
         ],
-        bi: &[BiUid::Dyn_React_Curr_Supp_DRGS_Mod],
-        ao: &[],
-        bo: &[],
+        bi: &[
+            BiUid::Mode_State_DRGS_ArGraMod,
+            BiUid::Dyn_React_Curr_Supp_DRGS_Mod,
+        ],
+        ao: &[
+            AoUid::Dyn_React_Curr_Supp_DRGS_ModPrio,
+            AoUid::Dyn_React_Curr_Supp_DRGS_WinTms,
+            AoUid::Dyn_React_Curr_Supp_DRGS_RmpTms,
+            AoUid::Dyn_React_Curr_Supp_DRGS_RvrtTms,
+            AoUid::Dyn_React_Curr_Supp_DRGS_EcpRef,
+            AoUid::Dyn_React_Curr_Supp_DRGS_ArGraMod,
+            AoUid::Dyn_React_Curr_Supp_DRGS_DbVMin,
+            AoUid::Dyn_React_Curr_Supp_DRGS_DbVMax,
+            AoUid::Dyn_React_Curr_Supp_DRGS_ArGraSag,
+            AoUid::Dyn_React_Curr_Supp_DRGS_ArGraSwl,
+            AoUid::Dyn_React_Curr_Supp_DRGS_FilTms,
+            AoUid::Dyn_React_Curr_Supp_DRGS_BlkZnV,
+            AoUid::Dyn_React_Curr_Supp_DRGS_HysBlkZnV,
+            AoUid::Dyn_React_Curr_Supp_DRGS_BlkZnTmms,
+            AoUid::Dyn_React_Curr_Supp_DRGS_HoldTmms,
+        ],
+        bo: &[
+            BoUid::Mode_State_DRGS_ArGraMod,
+            BoUid::Dyn_React_Curr_Supp_DRGS_Mod,
+        ],
     }
 }
 
 /// Point list for the DVW-001 (Dynamic Volt-Watt) conformance test.
-pub fn dvw_001() -> ConformancePoints {
-    ConformancePoints {
+pub fn dvw_001(profile: &ProfileIndex) -> ConformancePoints {
+    conformance_points! {
+        profile;
         ai: &[
             AiUid::Dyn_Volt_Watt_DVWD_ModPrio,
             AiUid::Dyn_Volt_Watt_DVWD_WinTms,
@@ -301,14 +482,25 @@ pub fn dvw_001() -> ConformancePoints {
             AiUid::Dyn_Volt_Watt_DVWD_ReqWSet,
         ],
         bi: &[BiUid::Dyn_Volt_Watt_DVWD_Mod],
-        ao: &[],
-        bo: &[],
+        ao: &[
+            AoUid::Dyn_Volt_Watt_DVWD_ModPrio,
+            AoUid::Dyn_Volt_Watt_DVWD_WinTms,
+            AoUid::Dyn_Volt_Watt_DVWD_RmpTms,
+            AoUid::Dyn_Volt_Watt_DVWD_RvrtTms,
+            AoUid::Dyn_Volt_Watt_DVWD2_EcpRef,
+            AoUid::Dyn_Volt_Watt_DVWD_DynVWGra,
+            AoUid::Dyn_Volt_Watt_DVWD_VWFilTms,
+            AoUid::Dyn_Volt_Watt_DVWD_DbVWLo,
+            AoUid::Dyn_Volt_Watt_DVWD_DbVWHi,
+        ],
+        bo: &[BoUid::Dyn_Volt_Watt_DVWD_Mod],
     }
 }
 
 /// Point list for the APL-001 (Active Power Limit) conformance test.
-pub fn apl_001() -> ConformancePoints {
-    ConformancePoints {
+pub fn apl_001(profile: &ProfileIndex) -> ConformancePoints {
+    conformance_points! {
+        profile;
         ai: &[
             AiUid::Active_Power_Limit_DWMX_ModPrio,
             AiUid::Active_Power_Limit_DWMX_WinTms,
@@ -320,14 +512,23 @@ pub fn apl_001() -> ConformancePoints {
             AiUid::Active_Power_Limit_DWMN_WLimPct,
         ],
         bi: &[BiUid::Active_Power_Limit_DWMX_Mod],
-        ao: &[],
-        bo: &[],
+        ao: &[
+            AoUid::Active_Power_Limit_DWMX_ModPrio,
+            AoUid::Active_Power_Limit_DWMX_WinTms,
+            AoUid::Active_Power_Limit_DWMX_RmpTms,
+            AoUid::Active_Power_Limit_DWMX_RvrtTms,
+            AoUid::Active_Power_Limit_DWMX_EcpRef,
+            AoUid::Active_Power_Limit_DWMX_WLimPct,
+            AoUid::Active_Power_Limit_DWMN_WLimPct,
+        ],
+        bo: &[BoUid::Active_Power_Limit_DWMX_Mod],
     }
 }
 
 /// Point list for the CHG-001 (Set Active Power / Charge-Discharge) conformance test.
-pub fn chg_001() -> ConformancePoints {
-    ConformancePoints {
+pub fn chg_001(profile: &ProfileIndex) -> ConformancePoints {
+    conformance_points! {
+        profile;
         ai: &[
             AiUid::Set_Active_Power_DWGC_ModPrio,
             AiUid::Set_Active_Power_DWGC_WinTms,
@@ -347,14 +548,32 @@ pub fn chg_001() -> ConformancePoints {
             BiUid::Set_Active_Power_DWGC_Mod,
             BiUid::Set_Active_Power_DWGC_UseRmpRte,
         ],
-        ao: &[],
-        bo: &[],
+        ao: &[
+            AoUid::Set_Active_Power_DWGC_ModPrio,
+            AoUid::Set_Active_Power_DWGC_WinTms,
+            AoUid::Set_Active_Power_DWGC_RmpTms,
+            AoUid::Set_Active_Power_DWGC_RvrtTms,
+            AoUid::Set_Active_Power_DWGC_GnWPctSpt,
+            AoUid::Set_Active_Power_DWGC_OplTmsMax_1,
+            AoUid::Set_Active_Power_DWGC_OplTmsMax_2,
+            AoUid::Set_Active_Power_DWGC_DschRpuRte,
+            AoUid::Set_Active_Power_DWGC_DschRpdRte,
+            AoUid::Set_Active_Power_DWGC_ChaRpuRte,
+            AoUid::Set_Active_Power_DWGC_ChaRpdRte,
+            AoUid::Set_Active_Power_DWGC_SocUseMinPct,
+            AoUid::Set_Active_Power_DWGC_SocUseMaxPct,
+        ],
+        bo: &[
+            BoUid::Set_Active_Power_DWGC_UseRmpRte,
+            BoUid::Set_Active_Power_DWGC_Mod,
+        ],
     }
 }
 
 /// Point list for the CCM-001 (Coordinated Charge/Discharge Management) conformance test.
-pub fn ccm_001() -> ConformancePoints {
-    ConformancePoints {
+pub fn ccm_001(profile: &ProfileIndex) -> ConformancePoints {
+    conformance_points! {
+        profile;
         ai: &[
             AiUid::Coord_Charge_Dischg_DTCD_ModPrio,
             AiUid::Coord_Charge_Dischg_DTCD_WinTms,
@@ -371,14 +590,29 @@ pub fn ccm_001() -> ConformancePoints {
             AiUid::Coord_Charge_Dischg_DTCD_DschDurMax,
         ],
         bi: &[BiUid::Coord_Charge_Dischg_DTCD_Mod],
-        ao: &[],
-        bo: &[],
+        ao: &[
+            AoUid::Coord_Charge_Dischg_DTCD_ModPrio,
+            AoUid::Coord_Charge_Dischg_DTCD_WinTms,
+            AoUid::Coord_Charge_Dischg_DTCD_RmpTms,
+            AoUid::Coord_Charge_Dischg_DTCD_RvrtTms,
+            AoUid::Coord_Charge_Dischg_DTCD_SocUseTgtPct,
+            AoUid::Coord_Charge_Dischg_DTCD_DateTgt_Date,
+            AoUid::Coord_Charge_Dischg_DTCD_DateTgt_Time,
+            AoUid::Coord_Charge_Dischg_DTCD_WhReq,
+            AoUid::Coord_Charge_Dischg_DTCD_ChaDurTms,
+            AoUid::Coord_Charge_Dischg_DTCD_SocDate,
+            AoUid::Coord_Charge_Dischg_DTCD_SocDateTms,
+            AoUid::Coord_Charge_Dischg_DTCD_ChaDurMax,
+            AoUid::Coord_Charge_Dischg_DTCD_DschDurMax,
+        ],
+        bo: &[BoUid::Coord_Charge_Dischg_DTCD_Mod],
     }
 }
 
 /// Point list for the APR1-001 (Peak Power Limiting) conformance test.
-pub fn apr1_001() -> ConformancePoints {
-    ConformancePoints {
+pub fn apr1_001(profile: &ProfileIndex) -> ConformancePoints {
+    conformance_points! {
+        profile;
         ai: &[
             AiUid::Peak_Power_Limiting_DWFL1_ModPrio,
             AiUid::Peak_Power_Limiting_DWFL1_WinTms,
@@ -393,14 +627,25 @@ pub fn apr1_001() -> ConformancePoints {
             AiUid::Peak_Power_Limiting_DWFL1_ReqW,
         ],
         bi: &[BiUid::Peak_Power_Limiting_DWFL1_Mod],
-        ao: &[],
-        bo: &[],
+        ao: &[
+            AoUid::Peak_Power_Limiting_DWFL1_ModPrio,
+            AoUid::Peak_Power_Limiting_DWFL1_WinTms,
+            AoUid::Peak_Power_Limiting_DWFL1_RmpTms,
+            AoUid::Peak_Power_Limiting_DWFL1_RvrtTms,
+            AoUid::Peak_Power_Limiting_DWFL1_EcpRef,
+            AoUid::Peak_Power_Limiting_DWFL1_FolWThr,
+            AoUid::Peak_Power_Limiting_DWFL1_FolWPct,
+            AoUid::Peak_Power_Limiting_DWFL1_RpuRte,
+            AoUid::Peak_Power_Limiting_DWFL1_RpdRte,
+        ],
+        bo: &[BoUid::Peak_Power_Limiting_DWFL1_Mod],
     }
 }
 
 /// Point list for the APR2-001 (Load Following) conformance test.
-pub fn apr2_001() -> ConformancePoints {
-    ConformancePoints {
+pub fn apr2_001(profile: &ProfileIndex) -> ConformancePoints {
+    conformance_points! {
+        profile;
         ai: &[
             AiUid::Load_Following_DWFL2_ModPrio,
             AiUid::Load_Following_DWFL2_WinTms,
@@ -415,14 +660,25 @@ pub fn apr2_001() -> ConformancePoints {
             AiUid::Load_Following_DWFL2_ReqW,
         ],
         bi: &[BiUid::Load_Following_DWFL2_Mod],
-        ao: &[],
-        bo: &[],
+        ao: &[
+            AoUid::Load_Following_DWFL2_ModPrio,
+            AoUid::Load_Following_DWFL2_WinTms,
+            AoUid::Load_Following_DWFL2_RmpTms,
+            AoUid::Load_Following_DWFL2_RvrtTms,
+            AoUid::Load_Following_DWFL2_EcpRef,
+            AoUid::Load_Following_DWFL2_FolWThr,
+            AoUid::Load_Following_DWFL2_FolWPct,
+            AoUid::Load_Following_DWFL2_RpuRte,
+            AoUid::Load_Following_DWFL2_RpdRte,
+        ],
+        bo: &[BoUid::Load_Following_DWFL2_Mod],
     }
 }
 
 /// Point list for the APR3-001 (Generation Following) conformance test.
-pub fn apr3_001() -> ConformancePoints {
-    ConformancePoints {
+pub fn apr3_001(profile: &ProfileIndex) -> ConformancePoints {
+    conformance_points! {
+        profile;
         ai: &[
             AiUid::Generation_Following_DWFL3_ModPrio,
             AiUid::Generation_Following_DWFL3_WinTms,
@@ -437,14 +693,25 @@ pub fn apr3_001() -> ConformancePoints {
             AiUid::Generation_Following_DWFL3_ReqW,
         ],
         bi: &[BiUid::Generation_Following_DWFL3_Mod],
-        ao: &[],
-        bo: &[],
+        ao: &[
+            AoUid::Generation_Following_DWFL3_ModPrio,
+            AoUid::Generation_Following_DWFL3_WinTms,
+            AoUid::Generation_Following_DWFL3_RmpTms,
+            AoUid::Generation_Following_DWFL3_RvrtTms,
+            AoUid::Generation_Following_DWFL3_EcpRef,
+            AoUid::Generation_Following_DWFL3_FolWThr,
+            AoUid::Generation_Following_DWFL3_FolWPct,
+            AoUid::Generation_Following_DWFL3_RpuRte,
+            AoUid::Generation_Following_DWFL3_RpdRte,
+        ],
+        bo: &[BoUid::Generation_Following_DWFL3_Mod],
     }
 }
 
 /// Point list for the AGC-001 (Automatic Generation Control) conformance test.
-pub fn agc_001() -> ConformancePoints {
-    ConformancePoints {
+pub fn agc_001(profile: &ProfileIndex) -> ConformancePoints {
+    conformance_points! {
+        profile;
         ai: &[
             AiUid::AGC_DAGC_ModPrio,
             AiUid::AGC_DAGC_WinTms,
@@ -465,14 +732,29 @@ pub fn agc_001() -> ConformancePoints {
             AiUid::AGC_DAGC_SocWhExpc,
         ],
         bi: &[BiUid::AGC_DAGC_Mod, BiUid::AGC_DAGC_UseRmpRte],
-        ao: &[],
-        bo: &[],
+        ao: &[
+            AoUid::AGC_DAGC_ModPrio,
+            AoUid::AGC_DAGC_WinTms,
+            AoUid::AGC_DAGC_RmpTms,
+            AoUid::AGC_DAGC_RvrtTms,
+            AoUid::AGC_DAGC_WSpt,
+            AoUid::AGC_DAGC_OplTmsMax_1,
+            AoUid::AGC_DAGC_OplTmsMax_2,
+            AoUid::AGC_DAGC_DschRpuRte,
+            AoUid::AGC_DAGC_DschRpdRte,
+            AoUid::AGC_DAGC_ChaRpuRte,
+            AoUid::AGC_DAGC_ChaRpdRte,
+            AoUid::AGC_DAGC_SocUseMinPct,
+            AoUid::AGC_DAGC_SocUseMaxPct,
+        ],
+        bo: &[BoUid::AGC_DAGC_UseRmpRte, BoUid::AGC_DAGC_Mod],
     }
 }
 
 /// Point list for the APS-001 (Active Power Smoothing) conformance test.
-pub fn aps_001() -> ConformancePoints {
-    ConformancePoints {
+pub fn aps_001(profile: &ProfileIndex) -> ConformancePoints {
+    conformance_points! {
+        profile;
         ai: &[
             AiUid::Active_Power_Smoothing_DWSM_ModPrio,
             AiUid::Active_Power_Smoothing_DWSM_WinTms,
@@ -491,14 +773,29 @@ pub fn aps_001() -> ConformancePoints {
             AiUid::Active_Power_Smoothing_DWSM_ReqWSet,
         ],
         bi: &[BiUid::Active_Power_Smoothing_DWSM_Mod],
-        ao: &[],
-        bo: &[],
+        ao: &[
+            AoUid::Active_Power_Smoothing_DWSM_ModPrio,
+            AoUid::Active_Power_Smoothing_DWSM_WinTms,
+            AoUid::Active_Power_Smoothing_DWSM_RmpTms,
+            AoUid::Active_Power_Smoothing_DWSM_RvrtTms,
+            AoUid::Active_Power_Smoothing_DWSM_EcpRef,
+            AoUid::Active_Power_Smoothing_DWSM_WSmthGra,
+            AoUid::Active_Power_Smoothing_DWSM_WSmthLoLim,
+            AoUid::Active_Power_Smoothing_DWSM_WSmthHiLim,
+            AoUid::Active_Power_Smoothing_DWSM_FilTms,
+            AoUid::Active_Power_Smoothing_DWSM_DschRpuRte,
+            AoUid::Active_Power_Smoothing_DWSM_DschRpdRte,
+            AoUid::Active_Power_Smoothing_DWSM_ChaRpuRte,
+            AoUid::Active_Power_Smoothing_DWSM_ChaRpdRte,
+        ],
+        bo: &[BoUid::Active_Power_Smoothing_DWSM_Mod],
     }
 }
 
 /// Point list for the VW-001 (Volt-Watt curve) conformance test.
-pub fn vw_001() -> ConformancePoints {
-    ConformancePoints {
+pub fn vw_001(profile: &ProfileIndex) -> ConformancePoints {
+    conformance_points! {
+        profile;
         ai: &[
             AiUid::Volt_Watt_DVWC1_ModPrio,
             AiUid::Volt_Watt_DVWC1_WinTms,
@@ -517,14 +814,29 @@ pub fn vw_001() -> ConformancePoints {
             AiUid::Volt_Watt_DVWC1_RpdChaRte,
         ],
         bi: &[BiUid::Volt_Watt_DVWC_Mod],
-        ao: &[],
-        bo: &[],
+        ao: &[
+            AoUid::Volt_Watt_DVWC_ModPrio,
+            AoUid::Volt_Watt_DVWC_WinTms,
+            AoUid::Volt_Watt_DVWC_RmpTms,
+            AoUid::Volt_Watt_DVWC_RvrtTms,
+            AoUid::Volt_Watt_DVWC_EcpRef,
+            AoUid::Volt_Watt_DVWC_VWCrv,
+            AoUid::Volt_Watt_DVWC_FilTms,
+            AoUid::Volt_Watt_DVWC_OplTmsMax_1,
+            AoUid::Volt_Watt_DVWC_OplTmsMax_2,
+            AoUid::Volt_Watt_DVWC_DschRpuRte,
+            AoUid::Volt_Watt_DVWC_DschRpdRte,
+            AoUid::Volt_Watt_DVWC_ChaRpuRte,
+            AoUid::Volt_Watt_DVWC_ChaRpdRte,
+        ],
+        bo: &[BoUid::Volt_Watt_DVWC_Mod],
     }
 }
 
 /// Point list for the FWC-001 (Freq-Watt Curve) conformance test.
-pub fn fwc_001() -> ConformancePoints {
-    ConformancePoints {
+pub fn fwc_001(profile: &ProfileIndex) -> ConformancePoints {
+    conformance_points! {
+        profile;
         ai: &[
             AiUid::Freq_Watt_Curve_DHFW2_ModPrio,
             AiUid::Freq_Watt_Curve_DHFW2_WinTms,
@@ -552,15 +864,47 @@ pub fn fwc_001() -> ConformancePoints {
             BiUid::Freq_Watt_Curve_DHFW1_HysEna,
             BiUid::Freq_Watt_Curve_DHFW1_SnptEna,
         ],
-        ao: &[],
-        bo: &[],
+        ao: &[
+            AoUid::Freq_Watt_Curve_DHFW2_ModPrio,
+            AoUid::Freq_Watt_Curve_DHFW2_WinTms,
+            AoUid::Freq_Watt_Curve_DHFW2_RmpTms,
+            AoUid::Freq_Watt_Curve_DHFW2_RvrtTms,
+            AoUid::Freq_Watt_Curve_DHFW2_EcpRef,
+            AoUid::Freq_Watt_Curve_DHFW2_HzWCrv,
+            AoUid::Freq_Watt_Curve_DHFW2_HysCrv,
+            AoUid::Freq_Watt_Curve_DLFW2_HysCrv,
+            AoUid::Freq_Watt_Curve_DHFW2_ActStrDlTmms,
+            AoUid::Freq_Watt_Curve_DHFW2_ActStopDlTmms,
+            AoUid::Freq_Watt_Curve_DHFW2_OplTmsMax_1,
+            AoUid::Freq_Watt_Curve_DHFW2_OplTmsMax_2,
+            AoUid::Freq_Watt_Curve_DHFW2_RpuRte,
+            AoUid::Freq_Watt_Curve_DHFW2_RpdRte,
+            AoUid::Freq_Watt_Curve_DHFW2_RpuChaRte,
+            AoUid::Freq_Watt_Curve_DHFW2_RpdChaRte,
+            AoUid::Freq_Watt_Curve_DHFW2_SocUseMinPct,
+            AoUid::Freq_Watt_Curve_DHFW2_SocUseMaxPct,
+        ],
+        bo: &[
+            BoUid::Freq_Watt_Curve_DHFW1_HysEna,
+            BoUid::Freq_Watt_Curve_DHFW1_SnptEna,
+            BoUid::Freq_Watt_Curve_DHFW2_Mod,
+        ],
     }
 }
 
 /// Point list for the CVAR-001 (Constant VAr) conformance test.
-pub fn cvar_001() -> ConformancePoints {
-    ConformancePoints {
-        ai: &[],
+pub fn cvar_001(profile: &ProfileIndex) -> ConformancePoints {
+    conformance_points! {
+        profile;
+        ai: &[
+            AiUid::Const_VArs_DVAR_ModPrio,
+            AiUid::Const_VArs_DVAR_WinTms,
+            AiUid::Const_VArs_DVAR_RmpTms,
+            AiUid::Const_VArs_DVAR_RvrtTms,
+            AiUid::Const_VArs_DVAR_VArTgtPct,
+            AiUid::Const_VArs_DVAR_OplTmsMax_1,
+            AiUid::Const_VArs_DVAR_OplTmsMax_2,
+        ],
         bi: &[BiUid::State_DGEN_OpnLoopTau, BiUid::Const_Vars_DVAR_Mod],
         ao: &[
             AoUid::Const_Vars_DVAR_ModPrio,
@@ -571,13 +915,14 @@ pub fn cvar_001() -> ConformancePoints {
             AoUid::Const_Vars_DVAR_OplTmsMax_1,
             AoUid::Const_Vars_DVAR_OplTmsMax_2,
         ],
-        bo: &[],
+        bo: &[BoUid::State_DGEN_OpnLoopTau, BoUid::Const_Vars_DVAR_Mod],
     }
 }
 
 /// Point list for the FPF-001 (Constant Power Factor) conformance test.
-pub fn fpf_001() -> ConformancePoints {
-    ConformancePoints {
+pub fn fpf_001(profile: &ProfileIndex) -> ConformancePoints {
+    conformance_points! {
+        profile;
         ai: &[
             AiUid::Constant_PF_DFPF_ModPrio,
             AiUid::Constant_PF_DFPF_WinTms,
@@ -589,16 +934,28 @@ pub fn fpf_001() -> ConformancePoints {
         bi: &[
             BiUid::State_DFPF_PFGnExtSet,
             BiUid::State_DFPF_PFLodExtSet,
-            BiUid::Constant_PF_DFPF,
+            BiUid::Constant_PF_DFPF_Mod,
         ],
-        ao: &[],
-        bo: &[],
+        ao: &[
+            AoUid::Constant_PF_DFPF_ModPrio,
+            AoUid::Constant_PF_DFPF_WinTms,
+            AoUid::Constant_PF_DFPF_RmpTms,
+            AoUid::Constant_PF_DFPF_RvrtTms,
+            AoUid::Constant_PF_DFPF_PFGnTgt,
+            AoUid::Constant_PF_DFPF_PFLodTgt,
+        ],
+        bo: &[
+            BoUid::State_DFPF_PFGnExtSet,
+            BoUid::State_DFPF_PFLodExtSet,
+            BoUid::Constant_PF_DFPF_Mod,
+        ],
     }
 }
 
 /// Point list for the VV-001 (Volt-VAr) conformance test.
-pub fn vv_001() -> ConformancePoints {
-    ConformancePoints {
+pub fn vv_001(profile: &ProfileIndex) -> ConformancePoints {
+    conformance_points! {
+        profile;
         ai: &[
             AiUid::Volt_VAr_DVVR_ModPrio,
             AiUid::Volt_VAr_DVVR_WinTms,
@@ -613,15 +970,26 @@ pub fn vv_001() -> ConformancePoints {
             AiUid::Volt_VAr_DVVR_VRefTmms,
             AiUid::Volt_VAr_DVVR_ReqVAr,
         ],
-        bi: &[BiUid::Volt_Var_DVVR],
-        ao: &[],
-        bo: &[],
+        bi: &[BiUid::Volt_Var_DVVR_Mod],
+        ao: &[
+            AoUid::Volt_Var_DVVR_ModPrio,
+            AoUid::Volt_Var_DVVR_WinTms,
+            AoUid::Volt_Var_DVVR_RmpTms,
+            AoUid::Volt_Var_DVVR_RvrtTms,
+            AoUid::Volt_Var_DVVR_EcpRef,
+            AoUid::Volt_Var_DVVR_VVArCrv,
+            AoUid::Volt_Var_DVVR_OplTmsMax_1,
+            AoUid::Volt_Var_DVVR_OplTmsMax_2,
+            AoUid::Volt_Var_DVVR_VRefTmms,
+        ],
+        bo: &[BoUid::Volt_Var_DVVR_Mod],
     }
 }
 
 /// Point list for the WV-001 (Watt-VAr) conformance test.
-pub fn wv_001() -> ConformancePoints {
-    ConformancePoints {
+pub fn wv_001(profile: &ProfileIndex) -> ConformancePoints {
+    conformance_points! {
+        profile;
         ai: &[
             AiUid::Watt_VAr_DWVR_ModPrio,
             AiUid::Watt_VAr_DWVR_WinTms,
@@ -634,15 +1002,25 @@ pub fn wv_001() -> ConformancePoints {
             AiUid::Watt_VAr_DWVR_OplTmsMax_2,
             AiUid::Watt_VAr_DWVR_ReqVAr,
         ],
-        bi: &[BiUid::Watt_Var_DWVR],
-        ao: &[],
-        bo: &[],
+        bi: &[BiUid::Watt_Var_DWVR_Mod],
+        ao: &[
+            AoUid::Watt_Var_DWVR_ModPrio,
+            AoUid::Watt_Var_DWVR_WinTms,
+            AoUid::Watt_Var_DWVR_RmpTms,
+            AoUid::Watt_Var_DWVR_RvrtTms,
+            AoUid::Watt_Var_DWVR_EcpRef,
+            AoUid::Watt_Var_DWVR_WVArCrv,
+            AoUid::Watt_Var_DWVR_OplTmsMax_1,
+            AoUid::Watt_Var_DWVR_OplTmsMax_2,
+        ],
+        bo: &[BoUid::Watt_Var_DWVR_Mod],
     }
 }
 
 /// Point list for the PFC-001 (PF Correction) conformance test.
-pub fn pfc_001() -> ConformancePoints {
-    ConformancePoints {
+pub fn pfc_001(profile: &ProfileIndex) -> ConformancePoints {
+    conformance_points! {
+        profile;
         ai: &[
             AiUid::PF_Correct_DPFC_ModPrio,
             AiUid::PF_Correct_DPFC_WinTms,
@@ -655,14 +1033,24 @@ pub fn pfc_001() -> ConformancePoints {
             AiUid::PF_Correct_DPFC_PFCorRef_rangeC_max,
         ],
         bi: &[BiUid::PF_Correct_DPFC_Mod],
-        ao: &[],
-        bo: &[],
+        ao: &[
+            AoUid::PF_Correct_DPFC_ModPrio,
+            AoUid::PF_Correct_DPFC_WinTms,
+            AoUid::PF_Correct_DPFC_RmpRte,
+            AoUid::PF_Correct_DPFC_RvrtTms,
+            AoUid::PF_Correct_DPFC_EcpRef,
+            AoUid::PF_Correct_DPFC_PFTrg,
+            AoUid::PF_Correct_DPFC_PFCorRef_rangeC_min,
+            AoUid::PF_Correct_DPFC_PFCorRef_rangeC_max,
+        ],
+        bo: &[BoUid::PF_Correct_DPFC_Mod],
     }
 }
 
 /// Point list for the PSIG-001 (Price Signal) conformance test.
-pub fn psig_001() -> ConformancePoints {
-    ConformancePoints {
+pub fn psig_001(profile: &ProfileIndex) -> ConformancePoints {
+    conformance_points! {
+        profile;
         ai: &[
             AiUid::Price_DPRG_ModPrio,
             AiUid::Price_DPRG_WinTms,
@@ -673,33 +1061,76 @@ pub fn psig_001() -> ConformancePoints {
             AiUid::Price_DPRG_OplTmsMax_2,
         ],
         bi: &[BiUid::Price_DPRG_Mod],
-        ao: &[],
-        bo: &[],
+        ao: &[
+            AoUid::Price_DPRG_ModPrio,
+            AoUid::Price_DPRG_WinTms,
+            AoUid::Price_DPRG_RmpTms,
+            AoUid::Price_DPRG_RvrtTms,
+            AoUid::Price_DPRG_PrcRef,
+            AoUid::Price_DPRG_OplTmsMax_1,
+            AoUid::Price_DPRG_OplTmsMax_2,
+        ],
+        bo: &[BoUid::Price_DPRG_Mod],
     }
 }
 
 /// Point list for the SCHED-001 (Backward-Compatible Scheduling) conformance test.
-pub fn sched_001() -> ConformancePoints {
-    ConformancePoints {
-        ai: &[],
-        bi: &[BiUid::BC_Scheduling_BC_FSCHn_SchdSt_2],
+pub fn sched_001(profile: &ProfileIndex) -> ConformancePoints {
+    conformance_points! {
+        profile;
+        ai: &[
+            AiUid::Config_MESA_NumSchd,
+            AiUid::BC_Scheduling_BC_FSCC_ActSchdRef,
+            AiUid::BC_Scheduling_BC_FSCC_Schd,
+            AiUid::BC_Scheduling_BC_FSCCn_Schd,
+            AiUid::BC_Scheduling_BC_FSCHn_SchdPrio,
+            AiUid::BC_Scheduling_MESAn_SchdTyp,
+            AiUid::BC_Scheduling_BC_FSCHn_StrTm_Date,
+            AiUid::BC_Scheduling_BC_FSCHn_StrTm_Time,
+            AiUid::BC_Scheduling_BC_FSCHn_NxtStrTm,
+            AiUid::BC_Scheduling_BC_FSCHn_SchdReuse,
+            AiUid::BC_Scheduling_BC_FSCHn_SchdSt_1,
+            AiUid::BC_Scheduling_BC_FSCHn_SchdSt_2,
+            AiUid::BC_Scheduling_BC_FSCHn_NumEntr,
+        ],
+        bi: &[
+            BiUid::BC_Scheduling_BC_FSCHn_SchdSt_2,
+            BiUid::BC_Scheduling_BC_FSCHn_SchdReuse_1,
+            BiUid::BC_Scheduling_BC_FSCHn_SchdReuse_2,
+            BiUid::BC_Scheduling_BC_FSCHn_SchdReuse_3,
+            BiUid::BC_Scheduling_BC_FSCHn_SchdReuse_4,
+            BiUid::BC_Scheduling_BC_FSCHn_SchdReuse_5,
+            BiUid::BC_Scheduling_BC_FSCHn_SchdReuse_6,
+            BiUid::BC_Scheduling_BC_FSCHn_SchdReuse_7,
+        ],
         ao: &[
             AoUid::BC_Scheduling_BC_FSCC_Schd,
             AoUid::BC_Scheduling_BC_FSCCn_Schd,
             AoUid::BC_Scheduling_BC_FSCHn_SchdPrio,
+            AoUid::BC_Scheduling_MESAn_SchdVal_valEq,
             AoUid::BC_Scheduling_BC_FSCHn_StrTm_Date,
             AoUid::BC_Scheduling_BC_FSCHn_StrTm_Time,
             AoUid::BC_Scheduling_BC_FSCHn_NxtStrTm,
             AoUid::BC_Scheduling_BC_FSCHn_SchdReuse,
             AoUid::BC_Scheduling_BC_FSCHn_NumEntr,
         ],
-        bo: &[],
+        bo: &[
+            BoUid::BC_Scheduling_BC_FSCHn_SchdSt_3,
+            BoUid::BC_Scheduling_BC_FSCHn_SchdReuse_1,
+            BoUid::BC_Scheduling_BC_FSCHn_SchdReuse_2,
+            BoUid::BC_Scheduling_BC_FSCHn_SchdReuse_3,
+            BoUid::BC_Scheduling_BC_FSCHn_SchdReuse_4,
+            BoUid::BC_Scheduling_BC_FSCHn_SchdReuse_5,
+            BoUid::BC_Scheduling_BC_FSCHn_SchdReuse_6,
+            BoUid::BC_Scheduling_BC_FSCHn_SchdReuse_7,
+        ],
     }
 }
 
 /// Point list for the SCHED-002 (IEEE 1815.2 Scheduling) conformance test.
-pub fn sched_002() -> ConformancePoints {
-    ConformancePoints {
+pub fn sched_002(profile: &ProfileIndex) -> ConformancePoints {
+    conformance_points! {
+        profile;
         ai: &[],
         bi: &[
             BiUid::Scheduling_FSCHn_SchdSt_2,
@@ -716,5 +1147,130 @@ pub fn sched_002() -> ConformancePoints {
             AoUid::Scheduling_FSCHn_NumEntr,
         ],
         bo: &[],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::PicsProfile;
+
+    #[test]
+    fn mon_001_only_contains_points_in_the_loaded_profile() {
+        let profile = PicsProfile::load_full_profile();
+        let mut index = ProfileIndex::from_profile(&profile);
+        let removed_index = AiUid::Monitoring_DECP_EcpConnType as u16;
+        let retained_index = AiUid::Monitoring_DECP_PhsConnTyp as u16;
+        index.ai_points.remove(&removed_index);
+        index
+            .ai_points
+            .get_mut(&retained_index)
+            .expect("point in profile")
+            .iec_61850_uid = "loaded-profile-uid".to_owned();
+
+        let points = mon_001(&index);
+        assert!(
+            !points
+                .ai
+                .iter()
+                .any(|point| point.point_index == removed_index)
+        );
+        assert!(points.ai.iter().any(|point| {
+            point.point_index == retained_index && point.iec_61850_uid == "loaded-profile-uid"
+        }));
+    }
+
+    #[test]
+    fn residual_contains_only_uncovered_profile_points() {
+        let profile = PicsProfile::load_full_profile();
+        let mut index = ProfileIndex::from_profile(&profile);
+        let mut ai_point = index
+            .ai_points
+            .values()
+            .next()
+            .expect("full profile has AI points")
+            .clone();
+        let mut bi_point = index
+            .bi_points
+            .values()
+            .next()
+            .expect("full profile has BI points")
+            .clone();
+        let mut ao_point = index
+            .ao_points
+            .values()
+            .next()
+            .expect("full profile has AO points")
+            .clone();
+        let mut bo_point = index
+            .bo_points
+            .values()
+            .next()
+            .expect("full profile has BO points")
+            .clone();
+        ai_point.point_index = u16::MAX;
+        bi_point.point_index = u16::MAX;
+        ao_point.point_index = u16::MAX;
+        bo_point.point_index = u16::MAX;
+        let expected_ai_uid = ai_point.iec_61850_uid.clone();
+        let expected_bi_uid = bi_point.iec_61850_uid.clone();
+        let expected_ao_uid = ao_point.iec_61850_uid.clone();
+        let expected_bo_uid = bo_point.iec_61850_uid.clone();
+        index.ai_points.insert(u16::MAX, ai_point);
+        index.bi_points.insert(u16::MAX, bi_point);
+        index.ao_points.insert(u16::MAX, ao_point);
+        index.bo_points.insert(u16::MAX, bo_point);
+
+        let points = residual(&index);
+        macro_rules! assert_residual {
+            ($points:expr, $uid:expr) => {{
+                let custom_point = $points
+                    .iter()
+                    .find(|point| point.point_index == u16::MAX)
+                    .expect("unknown profile index is included");
+                assert_eq!(custom_point.iec_61850_uid, $uid);
+                assert!(
+                    $points
+                        .windows(2)
+                        .all(|pair| pair[0].point_index < pair[1].point_index)
+                );
+            }};
+        }
+        assert_residual!(points.ai, expected_ai_uid);
+        assert_residual!(points.bi, expected_bi_uid);
+        assert_residual!(points.ao, expected_ao_uid);
+        assert_residual!(points.bo, expected_bo_uid);
+        assert!(points.bi.iter().any(|point| point.point_index == 5001));
+        assert!(points.ao.iter().any(|point| point.point_index == 3005));
+        assert!(
+            !points
+                .ai
+                .iter()
+                .any(|point| point.point_index == AiUid::Monitoring_DECP_EcpConnType as u16)
+        );
+        assert!(
+            !points
+                .bi
+                .iter()
+                .any(|point| point.point_index == BiUid::Alarm_LCCH1_ChLiv as u16)
+        );
+        assert!(
+            !points
+                .ao
+                .iter()
+                .any(|point| point.point_index == AoUid::Connect_DCTE3_WinTms as u16)
+        );
+        assert!(
+            !points
+                .bo
+                .iter()
+                .any(|point| point.point_index == BoUid::Monitoring_CSWI_Pos as u16)
+        );
+
+        index.ai_points.clear();
+        index.bi_points.clear();
+        index.ao_points.clear();
+        index.bo_points.clear();
+        assert_eq!(residual(&index), ConformancePoints::default());
     }
 }

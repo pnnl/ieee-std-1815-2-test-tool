@@ -202,6 +202,21 @@ impl PicsProfile {
         Ok(())
     }
 
+    /// Resize one curve without validating unrelated profile edits or saving it.
+    pub fn resize_curve_points(
+        &mut self,
+        curve_index: usize,
+        count: i64,
+    ) -> Result<(), ValidationErrors> {
+        let curve = self.ai.curves.get_mut(curve_index).ok_or_else(|| {
+            ValidationErrors::from_error(ValidationError {
+                point: format!("AI.curves[{curve_index}]"),
+                message: "Curve index is out of range".to_string(),
+            })
+        })?;
+        curve.resize_points(count)
+    }
+
     /// Append default curves and validate the entire profile, rolling back on failure.
     /// Returns the zero-based index of the first added curve.
     pub fn add_default_curves(&mut self, count: u16) -> Result<usize, ValidationErrors> {
@@ -233,31 +248,6 @@ impl PicsProfile {
             return Err(errors);
         }
         Ok(initial_count)
-    }
-
-    /// For use with user-input data only. For internal construction, always use `PicsProfile::new()`.
-    pub fn new_unsafe_for_collecting_errors(
-        key: KeySheet,
-        bo: BinaryOutputs,
-        bi: BinaryInputs,
-        ao: AnalogOutputs,
-        ai: AnalogInputs,
-        ctr: Vec<CtrPoint>,
-    ) -> (Self, ValidationErrors) {
-        let new_profile = Self {
-            key,
-            bo,
-            bi,
-            ao,
-            ai,
-            ctr,
-            _private_to_force_new_constructor: (),
-        };
-
-        match new_profile.validate() {
-            Ok(_) => (new_profile.clone(), ValidationErrors::new()),
-            Err(errors) => (new_profile.clone(), errors),
-        }
     }
 
     /// Return an owned copy of the cached, validated full.json profile embedded at build time.
@@ -313,6 +303,55 @@ impl Validate for PicsProfile {
 mod profile_index_tests {
     use super::*;
     use crate::profile::{profile_index::ProfileIndex, values::TransmissionI32};
+
+    #[test]
+    fn test_resize_curve_points_preserves_unrelated_invalid_edits() {
+        let mut profile = PicsProfile::load_full_profile().into_unvalidated();
+        profile.ai.curves[0]
+            .curve_type
+            .set_value_unsafe(EngineeringF64(99.0));
+        profile.ai.curves[0]
+            .x_units
+            .set_value_unsafe(EngineeringF64(255.0));
+        profile.ai.points[0].set_value_unsafe(EngineeringF64(-999.0));
+        let original = profile.clone();
+        profile.resize_curve_points(0, 0).unwrap();
+        profile.resize_curve_points(0, 1).unwrap();
+        assert_eq!(
+            profile.ai.curves[0].curve_type,
+            original.ai.curves[0].curve_type
+        );
+        assert_eq!(profile.ai.curves[0].x_units, original.ai.curves[0].x_units);
+        assert_eq!(profile.ai.curves[1..], original.ai.curves[1..]);
+        assert_eq!(profile.ai.points, original.ai.points);
+        assert_eq!(profile.ao, original.ao);
+        assert!(profile.validate().is_err());
+    }
+
+    #[test]
+    fn test_resize_curve_points_invalid_index_is_atomic() {
+        let mut profile = PicsProfile::load_full_profile().into_unvalidated();
+        let original = profile.clone();
+        for index in [profile.ai.curves.len(), usize::MAX] {
+            assert!(profile.resize_curve_points(index, 1).is_err());
+            assert_eq!(profile, original);
+        }
+    }
+
+    #[test]
+    fn test_add_default_curves_restores_profile_on_validation_failure() {
+        let mut profile = PicsProfile::load_full_profile().into_unvalidated();
+        profile.ai.curves[0]
+            .curve_type
+            .set_value_unsafe(EngineeringF64(99.0));
+        let original = profile.clone();
+
+        profile
+            .add_default_curves(1)
+            .expect_err("invalid profile must be rejected");
+
+        assert_eq!(profile, original);
+    }
 
     fn make_ai(point_index: u16, name: &str) -> AiPoint {
         AiPoint::new(
@@ -483,21 +522,6 @@ mod profile_index_tests {
     }
 
     #[test]
-    fn test_add_default_curves_restores_profile_on_validation_failure() {
-        let mut profile = PicsProfile::load_full_profile().into_unvalidated();
-        profile.ai.curves[0]
-            .curve_type
-            .set_value_unsafe(EngineeringF64(99.0));
-        let original = profile.clone();
-
-        profile
-            .add_default_curves(1)
-            .expect_err("invalid profile must be rejected");
-
-        assert_eq!(profile, original);
-    }
-
-    #[test]
     fn test_ao_to_ai_base_point() {
         let profile = make_minimal_profile();
         let idx = ProfileIndex::from_profile(&profile);
@@ -509,6 +533,55 @@ mod profile_index_tests {
         let profile = make_minimal_profile();
         let idx = ProfileIndex::from_profile(&profile);
         assert!(!idx.ao_to_ai.contains_key(&11));
+    }
+
+    #[test]
+    fn test_ai_association_used_when_ao_association_missing() {
+        let mut profile = make_minimal_profile().into_unvalidated();
+        let mut ai = make_ai(21, "AI21");
+        ai.assoc_ao = Some("AO11".into());
+        profile.ai.points.push(ai);
+
+        let idx = ProfileIndex::from_profile(&profile.into_validated().unwrap());
+        assert_eq!(idx.ao_to_ai.get(&11), Some(&21));
+        assert_eq!(idx.ai_to_ao.get(&21), Some(&11));
+        assert!(idx.base_ai_indices.contains(&21));
+    }
+
+    #[test]
+    fn test_ai_association_preserves_explicit_ao_associations() {
+        let mut profile = make_minimal_profile().into_unvalidated();
+        profile.ai.points[0].assoc_ao = Some("AO11".into());
+        let mut ai = make_ai(21, "AI21");
+        ai.assoc_ao = Some("AO10".into());
+        profile.ai.points.push(ai);
+
+        let idx = ProfileIndex::from_profile(&profile.into_validated().unwrap());
+        assert_eq!(idx.ao_to_ai.get(&10), Some(&20));
+        assert_eq!(idx.ai_to_ao.get(&20), Some(&10));
+        assert!(!idx.ao_to_ai.contains_key(&11));
+        assert!(!idx.ai_to_ao.contains_key(&21));
+    }
+
+    #[test]
+    fn test_ai_association_to_missing_ao_is_ignored() {
+        let mut profile = make_minimal_profile().into_unvalidated();
+        let mut ai = make_ai(21, "AI21");
+        ai.assoc_ao = Some("AO99".into());
+        profile.ai.points.push(ai);
+
+        let idx = ProfileIndex::from_profile(&profile.into_validated().unwrap());
+        assert!(!idx.ao_to_ai.contains_key(&99));
+        assert!(!idx.ai_to_ao.contains_key(&21));
+    }
+
+    #[test]
+    fn test_full_profile_fwc_ramp_up_association() {
+        let profile = PicsProfile::load_full_profile();
+        let idx = ProfileIndex::from_profile(&profile);
+        assert_eq!(idx.ao_to_ai.get(&191), Some(&268));
+        assert_eq!(idx.ai_to_ao.get(&268), Some(&191));
+        assert!(idx.base_ai_indices.contains(&268));
     }
 
     #[test]

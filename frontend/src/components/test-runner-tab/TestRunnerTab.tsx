@@ -18,8 +18,8 @@ import {
   type Preferences,
   type DeviceUnderTest,
   savePreferences,
+  isReferenceOutstation,
 } from '../../utils/preferences'
-import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group'
 
 const PROCESS_STATUS_CLASSES: Partial<Record<ProcessStatus, string>> = {
   stopped: styles.statusStopped,
@@ -34,9 +34,12 @@ const PROCESS_STATUS_CLASSES: Partial<Record<ProcessStatus, string>> = {
 import type { PicsProfile } from '@/api/generated'
 import { toast } from 'sonner'
 import TestResultsTree from './TestResultsTree'
+import PointResultsTable from './PointResultsTable'
 import { type Scenario, fetchScenarios } from './scenarios'
 import { Button } from '../ui/button'
 import { Input } from '../ui/input'
+
+const START_TEST_RUN_LABEL = 'Start Test Run'
 
 interface TestRunnerTabProps {
   profileData: PicsProfile
@@ -49,6 +52,7 @@ function TestRunnerTab({
   preferences,
   currentProfileName = null,
 }: TestRunnerTabProps) {
+  const referenceOutstation = isReferenceOutstation(preferences.outstationIp)
   const [processStatuses, setProcessStatuses] = useState<ProcessStatusMap>(
     new Map([
       ['test_runner', 'not started'],
@@ -75,14 +79,9 @@ function TestRunnerTab({
   >(() => {
     return { ...preferences.enabledScenarios }
   })
-  const [deviceUnderTest, setDeviceUnderTest] = useState<DeviceUnderTest>(
+  const [deviceUnderTest] = useState<DeviceUnderTest>(
     preferences.deviceUnderTest ?? 'outstation',
   )
-
-  const handleDeviceUnderTestChange = (device: DeviceUnderTest) => {
-    setDeviceUnderTest(device)
-    savePreferences({ ...preferences, deviceUnderTest: device })
-  }
 
   const LOG_SOURCES: LogSource[] = [
     'test_runner',
@@ -123,10 +122,11 @@ function TestRunnerTab({
     }
   }, [logs])
 
-  // Fetch scenarios from API on mount
   useEffect(() => {
-    fetchScenarios()
+    let cancelled = false
+    fetchScenarios(profileData)
       .then((fetched) => {
+        if (cancelled) return
         setScenarios(fetched)
         setEnabledScenarios((prev) => {
           const defaults = Object.fromEntries(fetched.map((s) => [s.id, true]))
@@ -134,12 +134,16 @@ function TestRunnerTab({
         })
       })
       .catch((error) => {
+        if (cancelled) return
         toast.error(
           'Failed to load scenarios: ' +
             (error instanceof Error ? error.message : 'Unknown error'),
         )
       })
-  }, [])
+    return () => {
+      cancelled = true
+    }
+  }, [profileData])
 
   // Cleanup on unmount
   useEffect(() => {
@@ -177,7 +181,7 @@ function TestRunnerTab({
 
       // Loopback selects the reference outstation; other IPs select an external one.
       const outstationConfig = {
-        use_reference_outstation: preferences.outstationIp === '127.0.0.1',
+        use_reference_outstation: referenceOutstation,
         ip_address: preferences.outstationIp,
         port: preferences.outstationPort,
       }
@@ -356,7 +360,6 @@ function TestRunnerTab({
 
   const handleClearLogs = () => {
     setLogs([])
-    setTestResults({})
     logIdCounterRef.current = 0
   }
 
@@ -404,21 +407,48 @@ function TestRunnerTab({
   }
 
   const renderedStatuses = []
+  const processLabels: Record<ProcessName, string> = {
+    test_runner: 'Test Runner',
+    control_station: 'Reference Control Station',
+    outstation: referenceOutstation
+      ? 'Reference Outstation'
+      : 'External Outstation',
+  }
+  const outstationEndpoint = `${referenceOutstation ? '127.0.0.1' : preferences.outstationIp}:${preferences.outstationPort}`
+  const processDescriptions: Partial<Record<ProcessName, string>> = {
+    control_station: 'Starts automatically for each run',
+    outstation: referenceOutstation
+      ? `Starts automatically · ${outstationEndpoint}`
+      : outstationEndpoint,
+  }
 
   for (const [processName, processStatus] of processStatuses.entries()) {
+    const externalOutstation =
+      processName === 'outstation' && !referenceOutstation
+    const statusClass = externalOutstation
+      ? styles.statusUnknown
+      : (PROCESS_STATUS_CLASSES[processStatus] ?? '')
     renderedStatuses.push(
-      <div key={processName} className={styles.statusRow}>
-        <div className={styles.statusMeta}>
-          <span
-            className={`${styles.statusIndicator} ${PROCESS_STATUS_CLASSES[processStatus] ?? ''}`}
-          ></span>
+      <div key={processName}>
+        <div className={styles.statusRow}>
           <span className={styles.statusLabel}>
-            {processName
-              .replace('_', ' ')
-              .replace(/\b\w/g, (c) => c.toUpperCase())}
+            {processLabels[processName]}
+            {statusClass && (
+              <span
+                aria-hidden="true"
+                className={`${styles.statusIndicator} ${statusClass}`}
+              />
+            )}
+          </span>
+          <span className={styles.statusText}>
+            {externalOutstation ? 'user-managed' : processStatus}
           </span>
         </div>
-        <span className={styles.statusText}>{processStatus}</span>
+        {processDescriptions[processName] && (
+          <p className={styles.statusDescription}>
+            {processDescriptions[processName]}
+          </p>
+        )}
       </div>,
     )
   }
@@ -471,25 +501,22 @@ function TestRunnerTab({
         >
           <aside className={styles.testRunnerSidebar}>
             <div className={styles.jobInfo}>
-              <div className={styles.statusList} aria-live="polite">
+              <div
+                className={styles.statusList}
+                aria-label="Test station status"
+                aria-live="polite"
+              >
                 {renderedStatuses}
               </div>
+              <p className={styles.statusHint}>
+                Configure the outstation in Settings.
+              </p>
             </div>
 
             <div className={styles.dutSection}>
-              <span className={styles.dutLabel}>Device Under Test</span>
-              <ToggleGroup
-                value={deviceUnderTest}
-                onValueChange={(value) =>
-                  handleDeviceUnderTestChange(value as DeviceUnderTest)
-                }
-                aria-label="Device under test"
-              >
-                <ToggleGroupItem value="control_station">
-                  Control Station
-                </ToggleGroupItem>
-                <ToggleGroupItem value="outstation">Outstation</ToggleGroupItem>
-              </ToggleGroup>
+              <span className={styles.dutLabel}>
+                Device Under Test: outstation
+              </span>
             </div>
 
             <div className={styles.testRunnerControls}>
@@ -497,11 +524,13 @@ function TestRunnerTab({
                 className={`${styles.btn} ${styles.startStopButton} ${runnerActive ? styles.btnDanger : styles.btnSuccess}`}
                 onClick={handleToggleTestRun}
                 disabled={isConnecting}
-                aria-label={runnerActive ? 'Stop test run' : 'Start test run'}
+                aria-label={
+                  runnerActive ? 'Stop test run' : START_TEST_RUN_LABEL
+                }
                 aria-pressed={runnerActive}
               >
                 {startIcon}&nbsp;&nbsp;&nbsp;
-                {runnerActive ? 'Stop Test Run' : 'Start Test Run'}
+                {runnerActive ? 'Stop Test Run' : START_TEST_RUN_LABEL}
               </button>
             </div>
 
@@ -545,6 +574,14 @@ function TestRunnerTab({
         />
         <Panel id="test-runner-logs" minSize="250px">
           <div className={styles.testRunnerLogs}>
+            {deviceUnderTest === 'outstation' && (
+              <PointResultsTable
+                key={jobId}
+                profile={profileData}
+                results={testResults}
+                scenarios={scenarios}
+              />
+            )}
             <div className={styles.logControls}>
               <div className={styles.logFilterGroup}>
                 <span className={styles.filterLabel}>Filter:</span>
@@ -597,8 +634,8 @@ function TestRunnerTab({
               {logs.length === 0 ? (
                 <div className={styles.logEmpty}>
                   <p>
-                    No logs yet. Click &quot;Start&quot; to begin the test
-                    runner.
+                    No logs yet. Click &quot;{START_TEST_RUN_LABEL}&quot; to
+                    begin the test runner.
                   </p>
                 </div>
               ) : filteredLogs.length === 0 ? (

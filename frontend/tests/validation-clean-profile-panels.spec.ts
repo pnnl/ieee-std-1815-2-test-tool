@@ -24,6 +24,10 @@ test('a clean profile shows no General panel and no BO/BI callout shell', async 
 
   for (const tabName of ['Binary Outputs', 'Binary Inputs'] as const) {
     await page.getByRole('tab', { name: tabName }).click()
+    // Both tabs have a Scada button; wait for the new tab's content first.
+    await expect(
+      page.getByRole('heading', { name: tabName, exact: true }),
+    ).toBeVisible()
 
     // Mount the Scada section so its rows are actually in the DOM.
     const scadaButton = page.getByRole('button', { name: /\bScada\b/i }).first()

@@ -1,6 +1,6 @@
 const STORAGE_KEY = 'mesa-profile-editor-preferences'
 
-export type DeviceUnderTest = 'control_station' | 'outstation'
+export type DeviceUnderTest = 'outstation'
 
 export interface Preferences {
   autoExpandSections: boolean
@@ -16,6 +16,13 @@ const DEFAULT_PREFERENCES: Preferences = {
   outstationPort: 20001,
   enabledScenarios: {},
   deviceUnderTest: 'outstation',
+}
+
+// Keep in sync with process_manager::is_loopback in the backend.
+export function isReferenceOutstation(address: string): boolean {
+  return ['local', 'localhost', '127.0.0.1'].includes(
+    address.trim().toLowerCase(),
+  )
 }
 
 export function isValidIpOrLocal(value: string): boolean {

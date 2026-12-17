@@ -8,14 +8,23 @@
  * assertions can be made against real state.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, waitFor, fireEvent, act } from '@testing-library/react'
+import {
+  render,
+  screen,
+  waitFor,
+  fireEvent,
+  act,
+  within,
+} from '@testing-library/react'
 import TestRunnerTab from './TestRunnerTab'
+import PointResultsTable from './PointResultsTable'
 import * as downloadLogs from './downloadLogs'
 import * as exportBundle from './exportBundle'
 import * as sonner from 'sonner'
 import type { PicsProfile } from '@/api/generated'
+import fullProfileJson from '../../../../data/profiles/full.json'
 import type { Preferences } from '../../utils/preferences'
-import type { LogSource, ProcessStatus } from './types'
+import type { LogSource, ProcessStatus, SunSpecComment } from './types'
 import { fetchScenarios } from './scenarios'
 
 // ---------------------------------------------------------------------------
@@ -68,6 +77,7 @@ class MockEventSource {
     scenarioId: string,
     testId: string,
     passed: boolean,
+    comments: SunSpecComment[] = [],
   ) {
     if (this.onmessage) {
       // The SSE envelope wraps the conformance object in the `message` field,
@@ -79,7 +89,7 @@ class MockEventSource {
         scenario_id: scenarioId,
         passed,
         timestamp: Date.now(),
-        comments: [],
+        comments,
       }
       this.onmessage({
         data: JSON.stringify({
@@ -116,7 +126,21 @@ class MockEventSource {
 // Minimal prop stubs
 // ---------------------------------------------------------------------------
 
-const fakeProfile = {} as PicsProfile
+const fakeProfile = {
+  AI: {
+    points: [{ point_index: 12, name: 'Test point' }],
+    meters: [],
+    ders: [],
+    inverters: [],
+    batteries: [],
+    curves: [],
+    schedules: [],
+    schedules_bc: [],
+  },
+  BI: { points: [], meters: [], ders: [], inverters: [], batteries: [] },
+  AO: { points: [], meters: [], inverters: [], batteries: [] },
+  BO: { points: [] },
+} as unknown as PicsProfile
 
 const fakePreferences: Preferences = {
   outstationIp: '127.0.0.1',
@@ -168,6 +192,22 @@ afterEach(() => {
 })
 
 describe('TestRunnerTab log action buttons', () => {
+  it('refreshes scenario expectations for the loaded profile', async () => {
+    const { rerender } = render(
+      <TestRunnerTab profileData={fakeProfile} preferences={fakePreferences} />,
+    )
+    await waitFor(() => {
+      expect(fetchScenarios).toHaveBeenLastCalledWith(fakeProfile)
+    })
+    const profile = { ...fakeProfile, AI: { ...fakeProfile.AI, points: [] } }
+    rerender(
+      <TestRunnerTab profileData={profile} preferences={fakePreferences} />,
+    )
+    await waitFor(() => {
+      expect(fetchScenarios).toHaveBeenLastCalledWith(profile)
+    })
+  })
+
   it('Copy Logs button is disabled when there are no logs', async () => {
     render(
       <TestRunnerTab profileData={fakeProfile} preferences={fakePreferences} />,
@@ -399,6 +439,735 @@ describe('handleDownload enabled when testResults is non-empty', () => {
   })
 })
 
+describe('point results', () => {
+  afterEach(() => MockEventSource.reset())
+
+  it('shows readback checks only for applicable curve and schedule points', () => {
+    const fullProfile = fullProfileJson as PicsProfile
+    const curve = fullProfile.AI.curves[0]
+    const schedule = fullProfile.AI.schedules[0]
+    const scheduleBc = fullProfile.AI.schedules_bc[0]
+    const profile = {
+      ...fakeProfile,
+      AI: {
+        ...fakeProfile.AI,
+        curves: [
+          {
+            ...curve,
+            curve_type: {
+              ...curve.curve_type,
+              point_index: 60001,
+              assoc_ao: 'AO60002',
+            },
+            x_values: [
+              { ...curve.curve_type, point_index: 60009, assoc_ao: null },
+            ],
+            y_values: [
+              { ...curve.curve_type, point_index: 60010, assoc_ao: null },
+            ],
+          },
+        ],
+        schedules: [
+          {
+            ...schedule,
+            identity: {
+              ...schedule.identity,
+              point_index: 60003,
+              assoc_ao: 'AO60004',
+            },
+            status: { ...schedule.status, point_index: 60005, assoc_ao: null },
+            time_offsets: [
+              { ...schedule.identity, point_index: 60011, assoc_ao: 'AO60011' },
+            ],
+            action_types: [],
+            action_indexes: [],
+            values: [],
+          },
+        ],
+        schedules_bc: [
+          {
+            ...scheduleBc,
+            identity: {
+              ...scheduleBc.identity,
+              point_index: 60006,
+              assoc_ao: 'AO60007',
+            },
+            status: {
+              ...scheduleBc.status,
+              point_index: 60008,
+              assoc_ao: null,
+            },
+            time_offsets: [
+              {
+                ...scheduleBc.identity,
+                point_index: 60012,
+                assoc_ao: 'AO60012',
+              },
+            ],
+            values: [],
+          },
+        ],
+      },
+      AO: {
+        ...fakeProfile.AO,
+        points: [
+          {
+            ...fullProfile.AO.points[0],
+            point_index: 60002,
+            assoc_ai: 'AI60001',
+          },
+          {
+            ...fullProfile.AO.points[0],
+            point_index: 60004,
+            assoc_ai: 'AI60003',
+          },
+        ],
+      },
+      BI: {
+        ...fakeProfile.BI,
+        points: [{ ...fullProfile.BI.points[0], point_index: 7 }],
+      },
+      BO: {
+        ...fakeProfile.BO,
+        points: [{ ...fullProfile.BO.points[0], point_index: 8 }],
+      },
+    } as PicsProfile
+    const comment: SunSpecComment = {
+      uid: 'uid',
+      index: 'AI60001',
+      check: 'curve_readback_matches_profile',
+      value: '',
+      message: 'Curve matches',
+      passed: true,
+    }
+    render(
+      <PointResultsTable
+        profile={profile}
+        results={{
+          test: {
+            event_type: 'conformance_test_result',
+            scenario_id: 'scenario',
+            test: 'MON_001',
+            timestamp: 1,
+            passed: false,
+            comments: [
+              comment,
+              {
+                ...comment,
+                index: 'AI60003',
+                check: 'schedule_readback_matches_profile',
+                message: 'Schedule differs',
+                passed: false,
+              },
+              { ...comment, index: 'AI12', passed: false },
+            ],
+          },
+        }}
+      />,
+    )
+
+    expect(
+      screen.getByLabelText(
+        'AO60002 / AI60001, Curve readback matches profile: Passed. AI60001: Curve matches',
+        { selector: 'td' },
+      ),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByLabelText(
+        'AO60004 / AI60003, Schedule readback matches profile: Failed. AI60003: Schedule differs',
+        { selector: 'td' },
+      ),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByLabelText(
+        'AI60006, Schedule readback matches profile: No information',
+        { selector: 'td' },
+      ),
+    ).toBeInTheDocument()
+    for (const index of ['AI60009', 'AI60010']) {
+      expect(
+        screen.getByLabelText(
+          `${index}, Curve readback matches profile: No information`,
+          { selector: 'td' },
+        ),
+      ).toBeInTheDocument()
+    }
+    for (const index of ['AI60011', 'AI60012']) {
+      expect(
+        screen.getByLabelText(
+          `${index}, Schedule readback matches profile: No information`,
+          { selector: 'td' },
+        ),
+      ).toBeInTheDocument()
+    }
+    for (const index of ['AI12', 'BI7', 'BO8', 'AI60005', 'AI60008']) {
+      for (const label of [
+        'Curve readback matches profile',
+        'Schedule readback matches profile',
+      ]) {
+        expect(
+          screen.getByLabelText(`${index}, ${label}: Not applicable`, {
+            selector: 'td',
+          }),
+        ).toHaveTextContent('n/a')
+      }
+    }
+    expect(
+      screen.getByLabelText(
+        'AO60002 / AI60001, Schedule readback matches profile: Not applicable',
+        { selector: 'td' },
+      ),
+    ).toHaveTextContent('n/a')
+    expect(
+      screen.getByLabelText(
+        'AO60004 / AI60003, Curve readback matches profile: Not applicable',
+        { selector: 'td' },
+      ),
+    ).toHaveTextContent('n/a')
+
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'Sort by Curve readback matches profile',
+      }),
+    )
+    const sortedRows = screen.getAllByRole('rowheader')
+    expect(sortedRows[sortedRows.length - 1]).toHaveTextContent(
+      'AO60002 / AI60001',
+    )
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'Sort by Schedule readback matches profile',
+      }),
+    )
+    expect(screen.getAllByRole('rowheader')[0]).toHaveTextContent(
+      'AO60004 / AI60003',
+    )
+  })
+
+  it('shows n/a for range checks on binary points and pairs', () => {
+    const profile = {
+      ...fakeProfile,
+      AI: { ...fakeProfile.AI, points: [{ point_index: 12 }] },
+      AO: { ...fakeProfile.AO, points: [{ point_index: 5 }] },
+      BI: {
+        ...fakeProfile.BI,
+        points: [{ point_index: 7 }, { point_index: 8 }],
+      },
+      BO: {
+        ...fakeProfile.BO,
+        points: [{ point_index: 9, assoc_bi: 'BI8' }, { point_index: 10 }],
+      },
+    } as PicsProfile
+    render(
+      <PointResultsTable
+        profile={profile}
+        results={{
+          test: {
+            event_type: 'conformance_test_result',
+            scenario_id: 'scenario',
+            test: 'MON_001',
+            timestamp: 1,
+            passed: false,
+            comments: [
+              {
+                uid: 'uid',
+                index: 'BI7',
+                check: 'within_profile_range',
+                value: '',
+                message: 'Unexpected binary range result',
+                passed: false,
+              },
+            ],
+          },
+        }}
+      />,
+    )
+
+    for (const index of ['BI7', 'BO10', 'BO9 / BI8']) {
+      expect(
+        screen.getByRole('cell', {
+          name: `${index}, Within profile range: Not applicable`,
+        }),
+      ).toHaveTextContent('n/a')
+    }
+    for (const index of ['AI12', 'AO5']) {
+      expect(
+        screen.getByRole('cell', {
+          name: `${index}, Within profile range: No information`,
+        }),
+      ).toBeInTheDocument()
+    }
+  })
+
+  it('shows n/a for writes to standalone inputs and receives from standalone outputs', () => {
+    const profile = {
+      ...fakeProfile,
+      AI: {
+        ...fakeProfile.AI,
+        points: [
+          { point_index: 12, name: 'Input only' },
+          { point_index: 13, name: 'Paired input' },
+        ],
+      },
+      AO: {
+        ...fakeProfile.AO,
+        points: [{ point_index: 5, assoc_ai: 'AI13' }, { point_index: 6 }],
+      },
+      BI: {
+        ...fakeProfile.BI,
+        points: [
+          { point_index: 7, name: 'Binary input only' },
+          { point_index: 8, name: 'Paired binary input' },
+        ],
+      },
+      BO: {
+        ...fakeProfile.BO,
+        points: [{ point_index: 9, assoc_bi: 'BI8' }, { point_index: 10 }],
+      },
+    } as PicsProfile
+    render(
+      <PointResultsTable
+        profile={profile}
+        results={{
+          test: {
+            event_type: 'conformance_test_result',
+            scenario_id: 'scenario',
+            test: 'MON_001',
+            timestamp: 1,
+            passed: false,
+            comments: [
+              {
+                uid: 'uid',
+                index: 'AI12',
+                check: 'written_to_outstation',
+                value: '',
+                message: 'Not written',
+                passed: false,
+              },
+            ],
+          },
+        }}
+      />,
+    )
+
+    expect(
+      screen.getByRole('cell', {
+        name: 'AI12, Written to outstation: Not applicable',
+      }),
+    ).toHaveTextContent('n/a')
+    expect(
+      screen.getByRole('cell', {
+        name: 'AO5 / AI13, Written to outstation: No information',
+      }),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByRole('cell', {
+        name: 'AO6, Written to outstation: No information',
+      }),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByRole('cell', {
+        name: 'BI7, Written to outstation: Not applicable',
+      }),
+    ).toHaveTextContent('n/a')
+    expect(
+      screen.getByRole('cell', {
+        name: 'BO9 / BI8, Written to outstation: No information',
+      }),
+    ).toBeInTheDocument()
+    for (const index of ['AO6', 'BO10']) {
+      expect(
+        screen.getByRole('cell', {
+          name: `${index}, Received from outstation: Not applicable`,
+        }),
+      ).toHaveTextContent('n/a')
+    }
+    for (const index of ['AI12', 'BI7', 'AO5 / AI13', 'BO9 / BI8']) {
+      expect(
+        screen.getByRole('cell', {
+          name: `${index}, Received from outstation: No information`,
+        }),
+      ).toBeInTheDocument()
+    }
+  })
+
+  it('shows associated AI and AO outcomes on one row', () => {
+    const profile = {
+      ...fakeProfile,
+      AI: {
+        ...fakeProfile.AI,
+        points: [{ point_index: 12, name: 'Test point' }],
+      },
+      AO: { ...fakeProfile.AO, points: [{ point_index: 5, assoc_ai: 'AI12' }] },
+    } as PicsProfile
+    const comment: SunSpecComment = {
+      uid: 'uid',
+      index: 'AI12',
+      check: 'received_from_outstation',
+      value: '',
+      message: 'Received',
+      passed: true,
+    }
+    render(
+      <PointResultsTable
+        profile={profile}
+        results={{
+          test: {
+            event_type: 'conformance_test_result',
+            scenario_id: 'scenario',
+            test: 'MON_001',
+            timestamp: 1,
+            passed: true,
+            comments: [
+              comment,
+              {
+                ...comment,
+                index: 'AO5',
+                check: 'written_to_outstation',
+                message: 'Written',
+              },
+            ],
+          },
+        }}
+      />,
+    )
+    expect(screen.getAllByRole('rowheader')).toHaveLength(1)
+    expect(
+      screen.getByRole('rowheader', { name: 'AO5 / AI12' }),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByRole('cell', {
+        name: 'AO5 / AI12, Received from outstation: Passed. AI12: Received',
+      }),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByRole('cell', {
+        name: 'AO5 / AI12, Written to outstation: Passed. AO5: Written',
+      }),
+    ).toBeInTheDocument()
+  })
+
+  it('sorts point, name, and check columns in both directions', () => {
+    const profile = {
+      ...fakeProfile,
+      AI: {
+        ...fakeProfile.AI,
+        points: [
+          { point_index: 10, name: 'Alpha' },
+          { point_index: 2, name: 'Zulu' },
+          { point_index: 3, name: 'Middle' },
+        ],
+      },
+    } as PicsProfile
+    const comment: SunSpecComment = {
+      uid: 'uid',
+      index: 'AI2',
+      check: 'received_from_outstation',
+      value: '',
+      message: 'Not received',
+      passed: false,
+    }
+    render(
+      <PointResultsTable
+        profile={profile}
+        results={{
+          test: {
+            event_type: 'conformance_test_result',
+            scenario_id: 'scenario',
+            test: 'MON_001',
+            timestamp: 1,
+            passed: false,
+            comments: [
+              comment,
+              { ...comment, index: 'AI10', passed: true },
+              { ...comment, index: 'AI3', check: 'written_to_outstation' },
+              {
+                ...comment,
+                index: 'AI2',
+                check: 'written_to_outstation',
+                passed: true,
+              },
+              { ...comment, index: 'AI10', check: 'within_profile_range' },
+              {
+                ...comment,
+                index: 'AI3',
+                check: 'within_profile_range',
+                passed: true,
+              },
+              {
+                ...comment,
+                index: 'AI3',
+                check: 'curve_readback_matches_profile',
+              },
+              {
+                ...comment,
+                index: 'AI2',
+                check: 'curve_readback_matches_profile',
+                passed: true,
+              },
+              {
+                ...comment,
+                index: 'AI10',
+                check: 'schedule_readback_matches_profile',
+              },
+              {
+                ...comment,
+                index: 'AI3',
+                check: 'schedule_readback_matches_profile',
+                passed: true,
+              },
+            ],
+          },
+        }}
+      />,
+    )
+
+    const columnHeaders = within(screen.getByRole('table')).getAllByRole(
+      'columnheader',
+    )
+    expect(columnHeaders[2]).toHaveTextContent('Supported by profile')
+    expect(columnHeaders[3]).toHaveTextContent('Status')
+    expect(columnHeaders[4]).toHaveTextContent('Written to outstation')
+    expect(columnHeaders[5]).toHaveTextContent('Received from outstation')
+
+    const indices = () =>
+      screen.getAllByRole('rowheader').map((row) => row.textContent)
+    const received = screen.getByRole('button', {
+      name: 'Sort by Received from outstation',
+    })
+    fireEvent.click(received)
+    expect(indices()).toEqual(['AI2', 'AI3', 'AI10'])
+    expect(received.closest('th')).toHaveAttribute('aria-sort', 'ascending')
+    fireEvent.click(received)
+    expect(indices()).toEqual(['AI10', 'AI3', 'AI2'])
+    expect(received.closest('th')).toHaveAttribute('aria-sort', 'descending')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Sort by Name' }))
+    expect(indices()).toEqual(['AI10', 'AI3', 'AI2'])
+    fireEvent.click(screen.getByRole('button', { name: 'Sort by Name' }))
+    expect(indices()).toEqual(['AI2', 'AI3', 'AI10'])
+    fireEvent.click(screen.getByRole('button', { name: 'Sort by Point' }))
+    expect(indices()).toEqual(['AI2', 'AI3', 'AI10'])
+    fireEvent.click(screen.getByRole('button', { name: 'Sort by Point' }))
+    expect(indices()).toEqual(['AI10', 'AI3', 'AI2'])
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Sort by Written to outstation' }),
+    )
+    expect(indices()).toEqual(['AI2', 'AI3', 'AI10'])
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Sort by Within profile range' }),
+    )
+    expect(indices()).toEqual(['AI10', 'AI2', 'AI3'])
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'Sort by Curve readback matches profile',
+      }),
+    )
+    expect(indices()).toEqual(['AI2', 'AI3', 'AI10'])
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'Sort by Schedule readback matches profile',
+      }),
+    )
+    expect(indices()).toEqual(['AI2', 'AI3', 'AI10'])
+    expect(
+      within(screen.getByRole('table')).getAllByRole('columnheader'),
+    ).toHaveLength(9)
+  })
+
+  it('sorts overall status and profile support independently', () => {
+    const profile = {
+      ...fakeProfile,
+      AI: { ...fakeProfile.AI, points: [] },
+      BI: {
+        ...fakeProfile.BI,
+        points: [1, 2, 3].map((point_index) => ({
+          ...(fullProfileJson as PicsProfile).BI.points[0],
+          point_index,
+        })),
+      },
+    } satisfies PicsProfile
+    const comment: SunSpecComment = {
+      uid: 'uid',
+      index: 'BI1',
+      check: 'received_from_outstation',
+      value: '',
+      message: 'Received',
+      passed: true,
+    }
+    render(
+      <PointResultsTable
+        profile={profile}
+        results={{
+          test: {
+            event_type: 'conformance_test_result',
+            scenario_id: 'scenario',
+            test: 'MON_001',
+            timestamp: 1,
+            passed: false,
+            comments: [
+              comment,
+              {
+                ...comment,
+                index: 'BI1',
+                check: 'within_profile_range',
+                passed: false,
+              },
+              { ...comment, index: 'BI3', passed: false },
+              { ...comment, index: 'AI12', passed: false },
+            ],
+          },
+        }}
+      />,
+    )
+
+    const indices = () =>
+      screen.getAllByRole('rowheader').map((row) => row.textContent)
+    const status = screen.getByRole('button', { name: 'Sort by Status' })
+    expect(status.closest('th')).toHaveAttribute('aria-sort', 'ascending')
+    expect(indices()).toEqual(['AI12', 'BI3', 'BI2', 'BI1'])
+    expect(
+      screen.getByRole('cell', { name: 'AI12, Status: Failed' }),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByRole('cell', { name: 'BI3, Status: Failed' }),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByRole('cell', { name: 'BI2, Status: No information' }),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByRole('cell', { name: 'BI1, Status: Passed' }),
+    ).toBeInTheDocument()
+
+    fireEvent.click(status)
+    expect(status.closest('th')).toHaveAttribute('aria-sort', 'descending')
+    expect(indices()).toEqual(['BI1', 'BI2', 'AI12', 'BI3'])
+
+    const support = screen.getByRole('button', {
+      name: 'Sort by Supported by profile',
+    })
+    const supportCell = (index: string) =>
+      within(
+        screen.getByRole('rowheader', { name: index }).closest('tr')!,
+      ).getAllByRole('cell')[1]
+    expect(supportCell('AI12')).toHaveTextContent(/^No$/)
+    expect(supportCell('BI3')).toHaveTextContent(/^Yes$/)
+    expect(supportCell('BI2')).toHaveTextContent(/^Yes$/)
+    fireEvent.click(support)
+    expect(indices()).toEqual(['AI12', 'BI1', 'BI2', 'BI3'])
+    fireEvent.click(support)
+    expect(indices()).toEqual(['BI1', 'BI2', 'BI3', 'AI12'])
+  })
+
+  it('shows only the selected scenario’s point results as events arrive', async () => {
+    vi.mocked(fetchScenarios).mockResolvedValueOnce([
+      {
+        id: 'sc-001',
+        name: 'Scenario One',
+        description: '',
+        expected_tests: [],
+      },
+      {
+        id: 'sc-002',
+        name: 'Scenario Two',
+        description: '',
+        expected_tests: [],
+      },
+    ])
+    const eventSource = await renderWithLogs([])
+    const selector = within(
+      screen.getByRole('region', { name: 'Point Results' }),
+    ).getByRole('combobox', { name: 'Scenario' })
+    expect(selector).toBeDisabled()
+    expect(selector).toHaveDisplayValue('No scenario results yet')
+    expect(screen.getByRole('rowheader', { name: 'AI12' })).toBeInTheDocument()
+    expect(
+      screen.getByRole('cell', {
+        name: 'AI12, Received from outstation: No information',
+      }),
+    ).toBeInTheDocument()
+
+    await act(async () => {
+      eventSource.simulateConformanceResult('sc-001', 'MON_001', false, [
+        {
+          uid: 'uid',
+          index: 'AI12',
+          check: 'received_from_outstation',
+          value: 'Not received',
+          message: 'AI12 has not been received',
+          passed: false,
+        },
+        {
+          uid: 'uid',
+          index: 'AI12',
+          check: 'within_profile_range',
+          value: 'In range',
+          message: 'AI12 is within range',
+          passed: true,
+        },
+      ])
+    })
+
+    expect(
+      screen.getByRole('cell', {
+        name: 'AI12, Received from outstation: Failed. AI12 has not been received',
+      }),
+    ).toHaveAttribute('title', 'AI12 has not been received')
+    expect(
+      screen.getByRole('cell', {
+        name: 'AI12, Within profile range: Passed. AI12 is within range',
+      }),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByRole('cell', {
+        name: 'AI12, Written to outstation: Not applicable',
+      }),
+    ).toHaveTextContent('n/a')
+
+    await act(async () => {
+      eventSource.simulateConformanceResult('sc-002', 'MON_001', false, [
+        {
+          uid: 'uid',
+          index: 'AI12',
+          check: 'within_profile_range',
+          value: 'Out of range',
+          message: 'AI12 is out of range',
+          passed: false,
+        },
+      ])
+    })
+    expect(selector).toBeEnabled()
+    expect(selector).toHaveDisplayValue('Scenario One')
+    expect(
+      screen.getByRole('cell', {
+        name: 'AI12, Within profile range: Passed. AI12 is within range',
+      }),
+    ).toBeInTheDocument()
+
+    fireEvent.change(selector, { target: { value: 'sc-002' } })
+    expect(selector).toHaveDisplayValue('Scenario Two')
+    expect(
+      screen.getByRole('cell', {
+        name: 'AI12, Within profile range: Failed. AI12 is out of range',
+      }),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByRole('cell', {
+        name: 'AI12, Received from outstation: No information',
+      }),
+    ).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: /clear logs/i }))
+    expect(selector).toHaveDisplayValue('Scenario Two')
+    fireEvent.change(selector, { target: { value: 'sc-001' } })
+    expect(
+      screen.getByRole('cell', {
+        name: 'AI12, Received from outstation: Failed. AI12 has not been received',
+      }),
+    ).toBeInTheDocument()
+  })
+})
+
 describe('pending test status', () => {
   afterEach(() => {
     vi.restoreAllMocks()
@@ -594,20 +1363,17 @@ describe('handleCopyLogs toast paths', () => {
 })
 
 // ---------------------------------------------------------------------------
-// Clear Logs resets Download button
-//
-// Clearing logs also resets testResults, so the Download button must
-// re-disable after Clear Logs is clicked.
+// Clear Logs preserves results and Download.
 // ---------------------------------------------------------------------------
 
-describe('handleClearLogs resets Download button', () => {
+describe('handleClearLogs preserves Download button', () => {
   afterEach(() => {
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
     MockEventSource.reset()
   })
 
-  it('re-disables Download after Clear Logs resets testResults', async () => {
+  it('keeps Download enabled after Clear Logs', async () => {
     vi.spyOn(exportBundle, 'triggerBundleDownload').mockImplementation(() => {})
 
     const es = await renderWithLogs([])
@@ -623,15 +1389,15 @@ describe('handleClearLogs resets Download button', () => {
       ).not.toBeDisabled()
     })
 
-    // Click Clear Logs: this resets both logs and testResults.
     const clearBtn = screen.getByRole('button', { name: /clear logs/i })
     await act(async () => {
       fireEvent.click(clearBtn)
     })
 
-    // Download must be disabled again because testResults is now empty.
     await waitFor(() => {
-      expect(screen.getByRole('button', { name: /^download$/i })).toBeDisabled()
+      expect(
+        screen.getByRole('button', { name: /^download$/i }),
+      ).not.toBeDisabled()
     })
   })
 })

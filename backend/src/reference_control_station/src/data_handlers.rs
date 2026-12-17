@@ -36,10 +36,6 @@ impl RefReadHandler {
     }
 
     fn write_record(&self, record: &DataRecord) {
-        if let Some(ref writer) = self.state.data_writer {
-            writer.write(record);
-        }
-
         let json_value = serde_json::to_value(record).unwrap_or_default();
 
         // Store latest value
@@ -49,9 +45,6 @@ impl RefReadHandler {
             .write()
             .unwrap()
             .insert(key, json_value.clone());
-
-        // Push to event history
-        self.state.push_event(json_value);
     }
 
     fn check_static_qualifier(&self, info: &HeaderInfo, type_name: &str) {
@@ -234,7 +227,7 @@ impl RefReadHandler {
                     );
                 } else {
                     tracing::warn!(
-                        "Control station received out-of-range curve selector AI{ai_index} = {curve_number} from outstation"
+                        "Outstation selected curve {curve_number} (AI{ai_index}), but that entry does not exist on the control station. Ignoring selection."
                     );
                 }
             } else if db
@@ -327,12 +320,6 @@ impl ReadHandler for RefReadHandler {
             header.iin.iin1.value,
             header.iin.iin2.value
         );
-
-        // Update last IIN
-        {
-            let mut iin = self.state.last_iin.write().unwrap();
-            *iin = Some((header.iin.iin1.value, header.iin.iin2.value));
-        }
 
         MaybeAsync::ready(())
     }
