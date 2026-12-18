@@ -19,6 +19,7 @@ use crate::config::ControlBehavior;
 use crate::state::AppState;
 use common::profile::DatabaseEntry;
 use common::profile::values::TransmissionI32;
+use common::uids::ao_uid::AoUid;
 
 /// Reference outstation application implementation.
 pub(crate) struct RefOutstationApplication {
@@ -407,7 +408,42 @@ impl RefControlHandler {
         }
     }
 
+    fn mux_selector_max_entries(&self, ao_index: u16) -> Option<u16> {
+        if ao_index == AoUid::Curve_DGSMn_InCrv as u16 {
+            Some(self.state.curve_database.read().unwrap().max_curves())
+        } else if ao_index == AoUid::BC_Scheduling_BC_FSCC_Schd as u16 {
+            Some(
+                self.state
+                    .schedule_bc_database
+                    .read()
+                    .unwrap()
+                    .max_schedules(),
+            )
+        } else if ao_index == AoUid::Scheduling_FSCC_Schd as u16 {
+            Some(self.state.schedule_database.read().unwrap().max_schedules())
+        } else {
+            None
+        }
+    }
+
     fn handle_select_analog_output(&mut self, value: TransmissionI32, index: u16) -> CommandStatus {
+        if !self
+            .state
+            .profile_index
+            .read()
+            .unwrap()
+            .ao_points
+            .contains_key(&index)
+        {
+            return CommandStatus::NotSupported;
+        }
+
+        if let Some(max_entries) = self.mux_selector_max_entries(index)
+            && (max_entries == 0 || value.0 < 1 || value.0 > i32::from(max_entries))
+        {
+            return CommandStatus::OutOfRange;
+        }
+
         // Range check runs first
         if !self.state.check_analog_range(index, value) {
             return CommandStatus::OutOfRange;
@@ -444,6 +480,19 @@ impl RefControlHandler {
             tracing::warn!(
                 "Conformance: AO{index} written by control station is not defined in the loaded PicsProfile"
             );
+            return CommandStatus::NotSupported;
+        }
+
+        if let Some(max_entries) = self.mux_selector_max_entries(index)
+            && (max_entries == 0 || value.0 < 1 || value.0 > i32::from(max_entries))
+        {
+            self.state.record_ao_range_violation(
+                index,
+                value,
+                TransmissionI32(1),
+                TransmissionI32(i32::from(max_entries)),
+            );
+            return CommandStatus::OutOfRange;
         }
 
         let behavior = self.state.get_analog_behavior(index);
@@ -522,6 +571,16 @@ impl ControlSupport<Group12Var1> for RefControlHandler {
         index: u16,
         _database: &mut DatabaseHandle,
     ) -> CommandStatus {
+        if !self
+            .state
+            .profile_index
+            .read()
+            .unwrap()
+            .bo_points
+            .contains_key(&index)
+        {
+            return CommandStatus::NotSupported;
+        }
         let behavior = self.state.get_binary_behavior(index);
         // SELECT always succeeds for already_executing (allows SBO pre-staging)
         if behavior == ControlBehavior::AlreadyExecuting {
@@ -551,6 +610,7 @@ impl ControlSupport<Group12Var1> for RefControlHandler {
             tracing::warn!(
                 "Conformance: BO{index} written by control station is not defined in the loaded PicsProfile"
             );
+            return CommandStatus::NotSupported;
         }
 
         let behavior = self.state.get_binary_behavior(index);

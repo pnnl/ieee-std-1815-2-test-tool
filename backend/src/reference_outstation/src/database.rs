@@ -27,8 +27,8 @@ pub(crate) fn init_database(outstation: &OutstationHandle, profile: &Validated<P
     let synced_zero = Time::Synchronized(Timestamp::new(0));
 
     outstation.transaction(|dnp3_db| {
-        // Binary inputs from profile — initialized to true so conformance tests pass
-        // before the control station issues its first BO sync.
+        // Binary inputs from profile — initialized to false (matching BinaryOutputStatus)
+        // so the control station's LatchOn writes must genuinely enable paired points.
         for bi in profile.bi.all_bi_points() {
             let event_class = to_dnp3_event_class(&bi.event_class);
             dnp3_db.add(
@@ -41,7 +41,7 @@ pub(crate) fn init_database(outstation: &OutstationHandle, profile: &Validated<P
             );
             dnp3_db.update(
                 bi.point_index,
-                &BinaryInput::new(true, Flags::ONLINE, synced_zero),
+                &BinaryInput::new(false, Flags::ONLINE, synced_zero),
                 UpdateOptions::no_event(),
             );
         }
