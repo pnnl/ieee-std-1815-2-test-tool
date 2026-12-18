@@ -8,7 +8,7 @@ mod data_record;
 mod outstation_io;
 mod state;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -130,13 +130,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Build shared state
     let control_station_state = Arc::new(ControlStationState {
         latest_transmission_values: RwLock::new(HashMap::new()),
+        base_profile: Arc::clone(&profile),
+        base_profile_index: Arc::clone(&profile_index),
         profile: RwLock::new(profile),
         profile_index: RwLock::new(profile_index),
         outstation_curve_database,
         schedule_bc_database,
         schedule_database,
-        sent_ao_indices: RwLock::new(HashSet::new()),
-        sent_bo_indices: RwLock::new(HashSet::new()),
+        sent_ao_values: RwLock::new(HashMap::new()),
+        sent_bo_values: RwLock::new(HashMap::new()),
+        prior_ai_values: RwLock::new(HashMap::new()),
         ai_range_violations: RwLock::new(HashMap::new()),
         ao_range_violations: RwLock::new(HashMap::new()),
         scenario_id: Arc::clone(&scenario_id),
@@ -230,23 +233,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             tracing::info!("Loading new scenario '{new_scenario_id}'");
 
+            // Size readback databases to hold every entry in the scenario profile so
+            // over-limit (MaxCurves/MaxSchedules) or unsupported readbacks from a
+            // non-conformant outstation are captured and flagged instead of silently dropped.
+            let scenario_max_curves = (new_profile.ai.curves.len() as u16).max(max_curves);
+            let scenario_max_schedules_bc =
+                (new_profile.ai.schedules_bc.len() as u16).max(max_schedules_bc);
+            let scenario_max_schedules = (new_profile.ai.schedules.len() as u16).max(max_schedules);
+
             // Rebuild in-memory databases from new profile
             *stdin_state.outstation_curve_database.write().unwrap() =
                 common::profile::CurveDatabase::from_profile(
                     &new_profile,
-                    max_curves,
+                    scenario_max_curves,
                     common::uids::ai_uid::AiUid::Curve_DGSMn_InCrv,
                 );
             *stdin_state.schedule_bc_database.write().unwrap() =
                 common::profile::ScheduleBCDatabase::from_profile(
                     &new_profile,
-                    max_schedules_bc,
+                    scenario_max_schedules_bc,
                     common::uids::ai_uid::AiUid::BC_Scheduling_BC_FSCC_Schd,
                 );
             *stdin_state.schedule_database.write().unwrap() =
                 common::profile::ScheduleDatabase::from_profile(
                     &new_profile,
-                    max_schedules,
+                    scenario_max_schedules,
                     common::uids::ai_uid::AiUid::Scheduling_FSCC_Schd,
                 );
 

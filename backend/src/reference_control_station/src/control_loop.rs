@@ -14,11 +14,13 @@
 //! scenario orchestrator to trigger an immediate cycle after a `new_scenario`
 //! command instead of waiting for the next periodic tick.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use common::conformance_testing::message_structure::is_multiplex_selector_ao;
 use common::profile::ProfileIndex;
+use common::profile::validation::ValidationErrors;
 use common::profile::values::TransmissionI32;
 use dnp3::app::control::{CommandStatus, Group12Var1, Group41Var1, OpType};
 use dnp3::master::{
@@ -81,11 +83,60 @@ async fn write_output_values_to_outstation(
     write_curves_and_poll(state, association).await;
     write_schedules_bc(state, association).await;
     write_schedules(state, association).await;
+
+    // Ensure post-write AI, BI, AnalogOutputStatus, and BinaryOutputStatus values are
+    // refreshed even for profiles without curves or schedules.
+    if let Err(err) = association
+        .clone()
+        .read(ReadRequest::class_scan(Classes::class0()))
+        .await
+    {
+        tracing::warn!("Control loop: final class-0 readback poll failed: {err}");
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Plain AO sync
 // ---------------------------------------------------------------------------
+
+/// Compute the expected transmission value for a plain (non-multiplexed) AO point.
+///
+/// Returns:
+/// - `Ok(None)` if `ao_index` is not in `profile_index.ao_points`, is a multiplex
+///   selector AO, or is paired with a curve/schedule AI point.
+/// - `Ok(Some(tx))` from the paired base/equipment AI point's engineering value, or
+///   `TransmissionI32(0)` clamped to `[ao.minimum(), ao.maximum()]` for unpaired AOs.
+pub(crate) fn expected_plain_ao_value(
+    ao_index: u16,
+    profile_index: &ProfileIndex,
+) -> Result<Option<TransmissionI32>, ValidationErrors> {
+    let Some(ao_point) = profile_index.ao_points.get(&ao_index) else {
+        return Ok(None);
+    };
+    if is_multiplex_selector_ao(ao_index) {
+        return Ok(None);
+    }
+
+    let Some(ai_index) = profile_index
+        .ao_to_ai
+        .get(&ao_index)
+        .filter(|ai_index| profile_index.ai_points.contains_key(ai_index))
+    else {
+        return Ok(Some(
+            TransmissionI32(0).clamp(ao_point.minimum(), ao_point.maximum()),
+        ));
+    };
+
+    // Skip AOs associated with curve/schedule AI points — those are
+    // managed by write_curves / write_schedules_bc / write_schedules.
+    if !profile_index.base_ai_indices.contains(ai_index) {
+        return Ok(None);
+    }
+
+    let ai_point = &profile_index.ai_points[ai_index];
+    TransmissionI32::try_from_engineering(ai_point.value(), ai_point.multiplier(), ai_point.offset)
+        .map(Some)
+}
 
 /// Write base AO/AI pairs and AOs without configured AI values at least once per scenario.
 /// Correct paired values whenever the current AI readback differs from the profile.
@@ -100,8 +151,8 @@ async fn write_all_ao_to_outstation(state: &ControlStationState, association: &A
 
     let writes = {
         let latest_input_values = state.latest_transmission_values.read().unwrap();
-        let sent_ao_indices = state.sent_ao_indices.read().unwrap();
-        pending_ao_writes(&profile_index, &latest_input_values, &sent_ao_indices)
+        let sent_ao_values = state.sent_ao_values.read().unwrap();
+        pending_ao_writes(&profile_index, &latest_input_values, &sent_ao_values)
     };
 
     for (ao_index, value) in writes {
@@ -112,58 +163,53 @@ async fn write_all_ao_to_outstation(state: &ControlStationState, association: &A
 fn pending_ao_writes(
     profile_index: &ProfileIndex,
     latest_input_values: &HashMap<String, serde_json::Value>,
-    sent_ao_indices: &HashSet<u16>,
+    sent_ao_values: &HashMap<u16, TransmissionI32>,
 ) -> Vec<(u16, TransmissionI32)> {
     profile_index
-            .ao_points
-            .keys()
-            .filter_map(|&ao_index| {
-                let Some(ai_index) = profile_index
-                    .ao_to_ai
-                    .get(&ao_index)
-                    .filter(|ai_index| profile_index.ai_points.contains_key(ai_index))
-                else {
-                    let ao_point = &profile_index.ao_points[&ao_index];
-                    let value = TransmissionI32(0).clamp(ao_point.minimum(), ao_point.maximum());
-                    return (!sent_ao_indices.contains(&ao_index)).then_some((ao_index, value));
-                };
-
-                // Skip AOs associated with curve/schedule AI points — those are
-                // managed by write_curves / write_schedules_bc / write_schedules.
-                if !profile_index.base_ai_indices.contains(ai_index) {
+        .ao_points
+        .keys()
+        .filter_map(|&ao_index| {
+            let expected_transmission = match expected_plain_ao_value(ao_index, profile_index) {
+                Ok(Some(value)) => value,
+                Ok(None) => return None,
+                Err(err) => {
+                    tracing::warn!(
+                        "Skipping AO{ao_index} sync due to invalid engineering value: {err}"
+                    );
                     return None;
                 }
+            };
 
-                let ai_point = profile_index.ai_points.get(ai_index)?;
-                let expected_transmission = match TransmissionI32::try_from_engineering(
-                    ai_point.value(),
-                    ai_point.multiplier(),
-                    ai_point.offset,
-                ) {
-                    Ok(value) => value,
-                    Err(err) => {
-                        tracing::warn!(
-                            "Skipping AO{ao_index} sync due to invalid engineering value for associated AI{ai_index}: {err}"
-                        );
-                        return None;
-                    }
-                };
+            let paired_base_ai = profile_index
+                .ao_to_ai
+                .get(&ao_index)
+                .copied()
+                .filter(|ai_idx| {
+                    profile_index.ai_points.contains_key(ai_idx)
+                        && profile_index.base_ai_indices.contains(ai_idx)
+                });
 
-                let key = format!("analog_input:{ai_index}");
-                let needs_write = !sent_ao_indices.contains(&ao_index) || match latest_input_values.get(&key) {
-                    Some(current) => {
-                        TransmissionI32(current["value"].as_f64().unwrap_or_else(|| panic!("Invalid value for analog input: AI{ai_index}: {current:?}")) as i32) != expected_transmission
-                    }
-                    None => true, // not yet received — write the profile value
-                };
-
-                if needs_write {
-                    Some((ao_index, expected_transmission))
-                } else {
-                    None
+            let needs_write = match paired_base_ai {
+                None => !sent_ao_values.contains_key(&ao_index),
+                Some(ai_index) => {
+                    !sent_ao_values.contains_key(&ao_index)
+                        || match latest_input_values.get(&format!("analog_input:{ai_index}")) {
+                            Some(current) => {
+                                TransmissionI32(current["value"].as_f64().unwrap_or_else(|| {
+                                    panic!(
+                                        "Invalid value for analog input: AI{ai_index}: {current:?}"
+                                    )
+                                }) as i32)
+                                    != expected_transmission
+                            }
+                            None => true, // not yet received — write the profile value
+                        }
                 }
-            })
-            .collect()
+            };
+
+            needs_write.then_some((ao_index, expected_transmission))
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -180,8 +226,8 @@ async fn write_bo_to_outstation(state: &ControlStationState, association: &Assoc
 
     let bo_writes = {
         let latest = state.latest_transmission_values.read().unwrap();
-        let sent_bo_indices = state.sent_bo_indices.read().unwrap();
-        pending_bo_writes(&profile_index, &latest, &sent_bo_indices)
+        let sent_bo_values = state.sent_bo_values.read().unwrap();
+        pending_bo_writes(&profile_index, &latest, &sent_bo_values)
     };
 
     for bo_index in bo_writes {
@@ -192,19 +238,30 @@ async fn write_bo_to_outstation(state: &ControlStationState, association: &Assoc
 fn pending_bo_writes(
     profile_index: &ProfileIndex,
     latest: &HashMap<String, serde_json::Value>,
-    sent_bo_indices: &HashSet<u16>,
+    sent_bo_values: &HashMap<u16, bool>,
 ) -> Vec<u16> {
     profile_index
-        .bi_points
+        .bo_points
         .keys()
-        .filter_map(|&bi_index| {
-            let &bo_index = profile_index.bi_to_bo.get(&bi_index)?;
-            let is_true = latest
-                .get(&format!("binary_input:{bi_index}"))
-                .and_then(|v| v["value"].as_bool())
-                .unwrap_or(false);
+        .filter_map(|&bo_index| {
+            let paired_present_bi = profile_index
+                .bo_to_bi
+                .get(&bo_index)
+                .copied()
+                .filter(|bi_index| profile_index.bi_points.contains_key(bi_index));
 
-            (!sent_bo_indices.contains(&bo_index) || !is_true).then_some(bo_index)
+            let needs_write = match paired_present_bi {
+                None => !sent_bo_values.contains_key(&bo_index),
+                Some(bi_index) => {
+                    let is_true = latest
+                        .get(&format!("binary_input:{bi_index}"))
+                        .and_then(|v| v["value"].as_bool())
+                        .unwrap_or(false);
+                    !sent_bo_values.contains_key(&bo_index) || !is_true
+                }
+            };
+
+            needs_write.then_some(bo_index)
         })
         .collect()
 }
@@ -475,7 +532,7 @@ async fn write_ao(
         .await
     {
         Ok(()) => {
-            state.record_ao_write(ao_index);
+            state.record_ao_write(ao_index, value);
             tracing::debug!("Control loop: wrote AO{ao_index} = {value} to the outstation");
         }
         Err(err) => {
@@ -500,7 +557,7 @@ async fn write_bo(state: &ControlStationState, association: &AssociationHandle, 
         .await
     {
         Ok(()) => {
-            state.record_bo_write(bo_index);
+            state.record_bo_write(bo_index, true);
             tracing::debug!("Control loop: sent LATCH_ON to BO{bo_index}");
         }
         Err(err) => {
@@ -518,7 +575,7 @@ mod tests {
     fn plain_ao_writes_include_outputs_without_configured_ai_values() {
         let profile = PicsProfile::load_full_profile();
         let index = ProfileIndex::from_profile(&profile);
-        let writes = pending_ao_writes(&index, &HashMap::new(), &HashSet::new());
+        let writes = pending_ao_writes(&index, &HashMap::new(), &HashMap::new());
         for ao_index in [3, 18, 19, 20, 47, 257, 448, 2011, 2208, 3066, 3409, 20008] {
             let point = &index.ao_points[&ao_index];
             let (_, value) = writes
@@ -528,8 +585,11 @@ mod tests {
             assert!(*value >= point.minimum() && *value <= point.maximum());
         }
         assert!(!writes.iter().any(|(ao_index, _)| *ao_index == 249));
+        assert!(!writes.iter().any(|(ao_index, _)| *ao_index == 244));
+        assert!(!writes.iter().any(|(ao_index, _)| *ao_index == 2000));
+        assert!(!writes.iter().any(|(ao_index, _)| *ao_index == 3000));
 
-        let sent: HashSet<_> = writes.iter().map(|(ao_index, _)| *ao_index).collect();
+        let sent: HashMap<_, _> = writes.iter().copied().collect();
         let repeated = pending_ao_writes(&index, &HashMap::new(), &sent);
         assert!(!repeated.iter().any(|(ao_index, _)| *ao_index == 3));
         assert!(!repeated.iter().any(|(ao_index, _)| *ao_index == 257));
@@ -550,15 +610,37 @@ mod tests {
                 serde_json::json!({ "value": value }),
             )])
         };
-        let mut sent = HashSet::new();
+        let mut sent = HashMap::new();
 
         assert!(pending_bo_writes(&index, &latest(true), &sent).contains(&bo_index));
-        sent.insert(bo_index);
+        sent.insert(bo_index, true);
         assert!(!pending_bo_writes(&index, &latest(true), &sent).contains(&bo_index));
         assert!(pending_bo_writes(&index, &latest(false), &sent).contains(&bo_index));
         assert!(pending_bo_writes(&index, &HashMap::new(), &sent).contains(&bo_index));
         sent.clear(); // A new scenario resets write tracking.
         assert!(pending_bo_writes(&index, &latest(true), &sent).contains(&bo_index));
+    }
+
+    #[test]
+    fn bo_without_configured_bi_is_written_once_per_scenario() {
+        let profile = PicsProfile::load_full_profile();
+        let mut index = ProfileIndex::from_profile(&profile);
+        let bo_index = 3;
+        index.bo_points.retain(|idx, _| *idx == bo_index);
+        index.bi_points.clear();
+
+        let mut sent = HashMap::new();
+        assert_eq!(
+            pending_bo_writes(&index, &HashMap::new(), &sent),
+            vec![bo_index]
+        );
+        sent.insert(bo_index, true);
+        assert!(pending_bo_writes(&index, &HashMap::new(), &sent).is_empty());
+        sent.clear();
+        assert_eq!(
+            pending_bo_writes(&index, &HashMap::new(), &sent),
+            vec![bo_index]
+        );
     }
 
     #[test]
@@ -574,7 +656,7 @@ mod tests {
                 .set_transmission_bounds(TransmissionI32(minimum), TransmissionI32(maximum))
                 .expect("valid bounds");
             assert_eq!(
-                pending_ao_writes(&index, &HashMap::new(), &HashSet::new()),
+                pending_ao_writes(&index, &HashMap::new(), &HashMap::new()),
                 vec![(3, TransmissionI32(expected))]
             );
         }

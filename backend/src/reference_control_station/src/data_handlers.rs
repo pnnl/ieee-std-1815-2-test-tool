@@ -134,7 +134,13 @@ impl RefReadHandler {
                 }
             }
             DataPointType::AnalogInput => {
-                if let Some(ai) = profile_index.ai_points.get(&record.index) {
+                let bounds_ai = self
+                    .state
+                    .base_profile_index
+                    .ai_points
+                    .get(&record.index)
+                    .or_else(|| profile_index.ai_points.get(&record.index));
+                if let Some(ai) = profile_index.ai_points.get(&record.index).or(bounds_ai) {
                     record.description = Some(ai.name.clone());
                     record.uid = Some(ai.iec_61850_uid.clone());
                     record.purpose = Some(ai.purpose.clone());
@@ -144,19 +150,21 @@ impl RefReadHandler {
                     record.engineering_value = Some(
                         EngineeringF64::from_transmitted(raw_value, ai.multiplier(), ai.offset).0,
                     );
-                    if raw_value < ai.minimum() || raw_value > ai.maximum {
+                    if let Some(bounds) = bounds_ai
+                        && (raw_value < bounds.minimum() || raw_value > bounds.maximum())
+                    {
                         tracing::warn!(
                             "Profile conformance: AI {} value {} out of range [{}, {}]",
                             record.index,
                             raw_value,
-                            ai.minimum(),
-                            ai.maximum()
+                            bounds.minimum(),
+                            bounds.maximum()
                         );
                         self.state.record_ai_range_violation(
                             record.index,
                             raw_value,
-                            ai.minimum(),
-                            ai.maximum(),
+                            bounds.minimum(),
+                            bounds.maximum(),
                         );
                     }
                 } else {
@@ -167,7 +175,13 @@ impl RefReadHandler {
                 }
             }
             DataPointType::AnalogOutput => {
-                if let Some(ao) = profile_index.ao_points.get(&record.index) {
+                let bounds_ao = self
+                    .state
+                    .base_profile_index
+                    .ao_points
+                    .get(&record.index)
+                    .or_else(|| profile_index.ao_points.get(&record.index));
+                if let Some(ao) = profile_index.ao_points.get(&record.index).or(bounds_ao) {
                     record.description = Some(ao.name.clone());
                     record.uid = Some(ao.iec_61850_uid.clone());
                     record.purpose = Some(ao.purpose.clone());
@@ -177,19 +191,21 @@ impl RefReadHandler {
                     record.engineering_value = Some(
                         EngineeringF64::from_transmitted(raw_value, ao.multiplier(), ao.offset).0,
                     );
-                    if raw_value < ao.minimum() || raw_value > ao.maximum() {
+                    if let Some(bounds) = bounds_ao
+                        && (raw_value < bounds.minimum() || raw_value > bounds.maximum())
+                    {
                         tracing::warn!(
                             "Profile conformance: AO {} value {} out of range [{}, {}]",
                             record.index,
                             raw_value,
-                            ao.minimum(),
-                            ao.maximum()
+                            bounds.minimum(),
+                            bounds.maximum()
                         );
                         self.state.record_ao_range_violation(
                             record.index,
                             raw_value,
-                            ao.minimum(),
-                            ao.maximum(),
+                            bounds.minimum(),
+                            bounds.maximum(),
                         );
                     }
                 } else {
