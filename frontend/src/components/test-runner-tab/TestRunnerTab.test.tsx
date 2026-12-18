@@ -789,6 +789,20 @@ describe('point results', () => {
         }),
       ).toBeInTheDocument()
     }
+    for (const index of ['AI12', 'BI7']) {
+      expect(
+        screen.getByRole('cell', {
+          name: `${index}, Expected value: Not applicable`,
+        }),
+      ).toHaveTextContent('n/a')
+    }
+    for (const index of ['AO5 / AI13', 'AO6', 'BO9 / BI8', 'BO10']) {
+      expect(
+        screen.getByRole('cell', {
+          name: `${index}, Expected value: No information`,
+        }),
+      ).toBeInTheDocument()
+    }
   })
 
   it('shows associated AI and AO outcomes on one row', () => {
@@ -826,6 +840,18 @@ describe('point results', () => {
                 check: 'written_to_outstation',
                 message: 'Written',
               },
+              {
+                ...comment,
+                index: 'AO5',
+                check: 'expected_value',
+                message: 'Matched 10',
+              },
+              {
+                ...comment,
+                index: 'AI12',
+                check: 'expected_value',
+                message: 'Read back 10',
+              },
             ],
           },
         }}
@@ -845,6 +871,11 @@ describe('point results', () => {
         name: 'AO5 / AI12, Written to outstation: Passed. AO5: Written',
       }),
     ).toBeInTheDocument()
+    expect(
+      screen.getByRole('cell', {
+        name: 'AO5 / AI12, Expected value: Passed. AO5: Matched 10. AI12: Read back 10',
+      }),
+    ).toHaveAttribute('title', 'AO5: Matched 10\nAI12: Read back 10')
   })
 
   it('sorts point, name, and check columns in both directions', () => {
@@ -929,6 +960,7 @@ describe('point results', () => {
     expect(columnHeaders[3]).toHaveTextContent('Status')
     expect(columnHeaders[4]).toHaveTextContent('Written to outstation')
     expect(columnHeaders[5]).toHaveTextContent('Received from outstation')
+    expect(columnHeaders[6]).toHaveTextContent('Expected value')
 
     const indices = () =>
       screen.getAllByRole('rowheader').map((row) => row.textContent)
@@ -955,6 +987,10 @@ describe('point results', () => {
     )
     expect(indices()).toEqual(['AI2', 'AI3', 'AI10'])
     fireEvent.click(
+      screen.getByRole('button', { name: 'Sort by Expected value' }),
+    )
+    expect(indices()).toEqual(['AI2', 'AI3', 'AI10'])
+    fireEvent.click(
       screen.getByRole('button', { name: 'Sort by Within profile range' }),
     )
     expect(indices()).toEqual(['AI10', 'AI2', 'AI3'])
@@ -972,7 +1008,7 @@ describe('point results', () => {
     expect(indices()).toEqual(['AI2', 'AI3', 'AI10'])
     expect(
       within(screen.getByRole('table')).getAllByRole('columnheader'),
-    ).toHaveLength(9)
+    ).toHaveLength(10)
   })
 
   it('sorts overall status and profile support independently', () => {

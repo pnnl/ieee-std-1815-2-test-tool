@@ -5,6 +5,7 @@ import type { ConformanceTestResult } from './types'
 export const POINT_CHECKS = [
   { check: 'written_to_outstation', label: 'Written to outstation' },
   { check: 'received_from_outstation', label: 'Received from outstation' },
+  { check: 'expected_value', label: 'Expected value' },
   { check: 'within_profile_range', label: 'Within profile range' },
   {
     check: 'curve_readback_matches_profile',
@@ -28,9 +29,13 @@ export type PointResultRow = {
   name: string
   supportedByProfile: boolean
   checks: Partial<Record<PointCheck, PointResult>>
+  expectedValueApplicable: boolean
   curveReadbackApplicable: boolean
   scheduleReadbackApplicable: boolean
 }
+
+const MULTIPLEX_SELECTOR_AI_INDICES = new Set([328, 2001, 3000])
+const MULTIPLEX_SELECTOR_AO_INDICES = new Set([244, 2000, 3000])
 
 const POINT_INDEX_PATTERN = /^(AI|AO|BI|BO)(0|[1-9]\d*)$/
 const MAX_DNP3_POINT_INDEX = 65_535 // Point indices are unsigned 16-bit integers.
@@ -67,6 +72,7 @@ export function buildPointResults(
           name: point.name,
           supportedByProfile: true,
           checks: {},
+          expectedValueApplicable: false,
           curveReadbackApplicable: false,
           scheduleReadbackApplicable: false,
         }
@@ -82,12 +88,17 @@ export function buildPointResults(
         ) {
           row.scheduleReadbackApplicable = true
         }
+      } else if (point.kind === 'bo') {
+        row.expectedValueApplicable = true
       }
     }
   }
 
   const analogInputs = flattenSection(profile, 'analog_inputs').filter(
     (point) => point.kind === 'ai',
+  )
+  const analogInputsByIndex = new Map(
+    analogInputs.map((point) => [`AI${point.point_index}`, point]),
   )
   const analogOutputs = flattenSection(profile, 'analog_outputs').filter(
     (point) => point.kind === 'ao',
@@ -96,7 +107,29 @@ export function buildPointResults(
     analogOutputs.map((point) => [`AO${point.point_index}`, point]),
   )
 
-  function mergePair(inputIndex: string, outputIndex: string) {
+  for (const point of analogOutputs) {
+    if (MULTIPLEX_SELECTOR_AO_INDICES.has(point.point_index)) continue
+    const assocAi = point.assoc_ai
+      ? analogInputsByIndex.get(point.assoc_ai)
+      : undefined
+    const isMultiplexedOrSelectorAi =
+      assocAi != null &&
+      (assocAi.locator.group.startsWith('curve_') ||
+        assocAi.locator.group.startsWith('schedule_') ||
+        MULTIPLEX_SELECTOR_AI_INDICES.has(assocAi.point_index))
+    if (!isMultiplexedOrSelectorAi) {
+      const row = rows.get(`AO${point.point_index}`)
+      if (row) {
+        row.expectedValueApplicable = true
+      }
+    }
+  }
+
+  function mergePair(
+    inputIndex: string,
+    outputIndex: string,
+    markExpectedValue = false,
+  ) {
     const inputRow = rows.get(inputIndex)
     const outputRow = rows.get(outputIndex)
     if (
@@ -108,6 +141,10 @@ export function buildPointResults(
       return
     }
     inputRow.index = `${outputIndex} / ${inputIndex}`
+    inputRow.expectedValueApplicable =
+      markExpectedValue ||
+      inputRow.expectedValueApplicable ||
+      outputRow.expectedValueApplicable
     rows.set(outputIndex, inputRow)
   }
 
@@ -135,14 +172,14 @@ export function buildPointResults(
   )
   for (const point of binaryOutputs) {
     if (point.assoc_bi?.startsWith('BI')) {
-      mergePair(point.assoc_bi, `BO${point.point_index}`)
+      mergePair(point.assoc_bi, `BO${point.point_index}`, true)
     }
   }
   for (const point of binaryInputs) {
     if (!point.assoc_bo?.startsWith('BO')) continue
     const output = binaryOutputsByIndex.get(point.assoc_bo)
     if (output && output.assoc_bi == null) {
-      mergePair(`BI${point.point_index}`, point.assoc_bo)
+      mergePair(`BI${point.point_index}`, point.assoc_bo, true)
     }
   }
 
@@ -163,6 +200,7 @@ export function buildPointResults(
             name: comment.uid || index,
             supportedByProfile: false,
             checks: {},
+            expectedValueApplicable: false,
             curveReadbackApplicable: false,
             scheduleReadbackApplicable: false,
           }
@@ -174,6 +212,9 @@ export function buildPointResults(
         if (column.check === 'schedule_readback_matches_profile') {
           row.scheduleReadbackApplicable = true
         }
+      }
+      if (column.check === 'expected_value') {
+        row.expectedValueApplicable = true
       }
       const previous = row.checks[column.check]
       row.checks[column.check] = {

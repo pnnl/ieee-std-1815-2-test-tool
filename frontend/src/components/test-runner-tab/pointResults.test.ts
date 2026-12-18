@@ -245,6 +245,7 @@ describe('buildPointResults', () => {
           ],
         },
       },
+      expectedValueApplicable: false,
       curveReadbackApplicable: false,
       scheduleReadbackApplicable: false,
     })
@@ -252,13 +253,14 @@ describe('buildPointResults', () => {
   })
 
   it.each([
-    ['AI65535', 'curve_readback_matches_profile', true, false],
-    ['AI65535', 'schedule_readback_matches_profile', false, true],
-    ['BI65535', 'received_from_outstation', false, false],
-    ['BO65535', 'written_to_outstation', false, false],
+    ['AI65535', 'expected_value', true, false, false],
+    ['AI65535', 'curve_readback_matches_profile', false, true, false],
+    ['AI65535', 'schedule_readback_matches_profile', false, false, true],
+    ['BI65535', 'received_from_outstation', false, false, false],
+    ['BO65535', 'written_to_outstation', false, false, false],
   ] as const)(
     'adds a row for an absent %s with a %s check',
-    (index, check, curve, schedule) => {
+    (index, check, expectedValue, curve, schedule) => {
       const comment: SunSpecComment = {
         uid: '',
         index,
@@ -279,6 +281,7 @@ describe('buildPointResults', () => {
         name: index,
         supportedByProfile: false,
         checks: { [check]: { passed: false, messages: ['Check failed'] } },
+        expectedValueApplicable: expectedValue,
         curveReadbackApplicable: curve,
         scheduleReadbackApplicable: schedule,
       })
@@ -318,6 +321,74 @@ describe('buildPointResults', () => {
     expect(row?.checks.schedule_readback_matches_profile).toEqual({
       passed: false,
       messages: [`${index}: Schedule 1 differs`],
+    })
+  })
+
+  it('marks expectedValueApplicable only on plain AO, paired base AO/AI, and paired BO/BI rows', () => {
+    const rows = buildPointResults(profile, {})
+    const byIndex = (index: string) => rows.find((row) => row.index === index)
+
+    // Unpaired plain AO (AO3)
+    expect(byIndex('AO3')?.expectedValueApplicable).toBe(true)
+    // Read-only AI (AI0)
+    expect(
+      byIndex(`AI${profile.AI.points[0].point_index}`)?.expectedValueApplicable,
+    ).toBe(false)
+    // Multiplex selector pair (AO244 / AI328)
+    expect(byIndex('AO244 / AI328')?.expectedValueApplicable).toBe(false)
+    // Curve data pair
+    const curveAi = `AI${profile.AI.curves[0].curve_type.point_index}`
+    const curveRow = rows.find((row) =>
+      row.index.split(' / ').includes(curveAi),
+    )
+    expect(curveRow?.expectedValueApplicable).toBe(false)
+    expect(curveRow?.curveReadbackApplicable).toBe(true)
+    // Paired BO / BI row
+    const pairedBoRow = rows.find((row) => /^BO\d+ \/ BI\d+$/.test(row.index))
+    expect(pairedBoRow?.expectedValueApplicable).toBe(true)
+    // Read-only BI row
+    const readOnlyBiRow = rows.find((row) => /^BI\d+$/.test(row.index))
+    expect(readOnlyBiRow?.expectedValueApplicable).toBe(false)
+  })
+
+  it('combines expected_value comments on merged AO / AI rows', () => {
+    const firstAi = profile.AI.points[0]
+    const firstAo = profile.AO.points[0]
+    const testProfile = structuredClone(profile)
+    testProfile.AI.points = [
+      { ...firstAi, point_index: 60001, assoc_ao: 'AO60002' },
+    ]
+    testProfile.AO.points = [
+      { ...firstAo, point_index: 60002, assoc_ai: 'AI60001' },
+    ]
+    const rows = buildPointResults(testProfile, {
+      test: result([
+        {
+          uid: 'uid',
+          index: 'AO60002',
+          check: 'expected_value',
+          value: '10',
+          message: 'AO60002 matches expected value (10)',
+          passed: true,
+        },
+        {
+          uid: 'uid',
+          index: 'AI60001',
+          check: 'expected_value',
+          value: '11',
+          message: 'AI60001 readback (11) does not match expected value (10)',
+          passed: false,
+        },
+      ]),
+    })
+    const row = rows.find((item) => item.index === 'AO60002 / AI60001')
+    expect(row?.expectedValueApplicable).toBe(true)
+    expect(row?.checks.expected_value).toEqual({
+      passed: false,
+      messages: [
+        'AO60002: AO60002 matches expected value (10)',
+        'AI60001: AI60001 readback (11) does not match expected value (10)',
+      ],
     })
   })
 })
