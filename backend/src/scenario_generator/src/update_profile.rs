@@ -1,31 +1,13 @@
 use std::collections::HashSet;
 
+use common::conformance_testing::message_structure::{ScenarioId, is_multiplex_selector_ai};
 use common::profile::validation::{Validated, ValidationError, ValidationErrors};
 use common::profile::values::{EngineeringF64, TransmissionI32};
 use common::profile::{
-    AiPoint, AnalogInputs, AnalogOutputs, BinaryInputs, BinaryOutputs, PicsProfile,
+    AiPoint, AnalogInputs, AnalogOutputs, BinaryInputs, BinaryOutputs, PicsProfile, ProfileIndex,
 };
-use common::uids::ai_uid::AiUid;
-use common::uids::ao_uid::AoUid;
 use rand::Rng;
 use tracing::{debug, info};
-
-use crate::scenarios::ScenarioId;
-
-/// Returns true if the AI point is a multiplex edit selector readback point.
-/// Modifying these points during scenario profile updates invalidates database multiplexing,
-/// so they are bypassed when randomizing or expanding point values.
-pub fn is_multiplex_selector_ai(point_index: u16) -> bool {
-    point_index == AiUid::Curve_DGSMn_InCrv as u16
-        || point_index == AiUid::BC_Scheduling_BC_FSCC_Schd as u16
-        || point_index == AiUid::Scheduling_FSCC_Schd as u16
-}
-
-pub fn is_multiplex_selector_ao(point_index: u16) -> bool {
-    point_index == AoUid::Curve_DGSMn_InCrv as u16
-        || point_index == AoUid::BC_Scheduling_BC_FSCC_Schd as u16
-        || point_index == AoUid::Scheduling_FSCC_Schd as u16
-}
 
 /// Transform a `PicsProfile` for the given scenario.
 ///
@@ -83,6 +65,7 @@ pub fn prepare_base_profile_for_scenarios(
     info!(
         "Boundary scenario selected; adjusting base profile bounds to provide headroom for testing."
     );
+    let profile_index = ProfileIndex::from_profile(&profile);
     let mut unvalidated = profile.into_unvalidated();
 
     // Adjust AO points
@@ -103,11 +86,19 @@ pub fn prepare_base_profile_for_scenarios(
         }
     }
 
-    // Adjust base AI points
-    for ai in &mut unvalidated.ai.points {
-        if is_multiplex_selector_ai(ai.point_index) {
-            continue;
-        }
+    // Adjust AO-paired base and equipment AI points (leaving read-only AI bounds untouched).
+    let ai_points: Vec<AiPoint> = unvalidated
+        .ai
+        .all_ai_points_full()
+        .into_iter()
+        .filter(|ai| {
+            !is_multiplex_selector_ai(ai.point_index)
+                && profile_index.base_ai_indices.contains(&ai.point_index)
+                && profile_index.ai_to_ao.contains_key(&ai.point_index)
+        })
+        .cloned()
+        .collect();
+    for ai in ai_points {
         let mut min = ai.minimum();
         let mut max = ai.maximum();
         let mut changed = false;
@@ -122,12 +113,15 @@ pub fn prepare_base_profile_for_scenarios(
         if changed {
             let eng_min = EngineeringF64::from_transmitted(min, ai.multiplier(), ai.offset);
             let eng_max = EngineeringF64::from_transmitted(max, ai.multiplier(), ai.offset);
-            ai.set_eng_bounds(eng_min, eng_max)?;
-            if ai.value() < eng_min {
-                ai.set_value(eng_min)?;
-            } else if ai.value() > eng_max {
-                ai.set_value(eng_max)?;
-            }
+            unvalidated.set_ai_point(&ai, |point| {
+                point.set_eng_bounds(eng_min, eng_max)?;
+                if point.value() < eng_min {
+                    point.set_value(eng_min)?;
+                } else if point.value() > eng_max {
+                    point.set_value(eng_max)?;
+                }
+                Ok(())
+            })?;
         }
     }
 
@@ -137,11 +131,13 @@ pub fn prepare_base_profile_for_scenarios(
 // ---------------------------------------------------------------------------
 // ModifyPoints
 // ---------------------------------------------------------------------------
-/// Set each AI point to a random value within its engineering limits.
+/// Set each writable (AO-paired) AI point to a random value within the intersection
+/// of its AI bounds and its paired AO bounds.
 fn modify_points(
     profile: Validated<PicsProfile>,
 ) -> Result<Validated<PicsProfile>, ValidationErrors> {
     let mut random_number_generator = rand::thread_rng();
+    let profile_index = ProfileIndex::from_profile(&profile);
     // TODO: BoPoint has no value field. To change BO and BI values, add a value
     // field to BiPoint, which is the BI readback point.
     let mut unvalidated_profile = profile.into_unvalidated();
@@ -160,8 +156,39 @@ fn modify_points(
             );
             continue;
         }
+        let Some(paired_ao) = profile_index
+            .ai_to_ao
+            .get(&point.point_index)
+            .and_then(|ao_idx| profile_index.ao_points.get(ao_idx))
+        else {
+            continue;
+        };
+
+        let tx_min = point.minimum().max(paired_ao.minimum());
+        let tx_max = point.maximum().min(paired_ao.maximum());
+        if tx_min > tx_max {
+            debug!(
+                "Skipping AI point '{}' during modify_points: disjoint AI/AO bounds [{}, {}]",
+                point.full_index(),
+                tx_min,
+                tx_max
+            );
+            continue;
+        }
+
+        // Avoid the i32::MIN DNP3 "not applicable" sentinel skipped by curve/schedule writers.
+        let effective_min = if tx_min.0 == i32::MIN && tx_max.0 > i32::MIN {
+            i32::MIN + 1
+        } else {
+            tx_min.0
+        };
+
         match unvalidated_profile.set_ai_point(&point, |point| {
-            set_random_ai_value(point, &mut random_number_generator)
+            let random_tx =
+                TransmissionI32(random_number_generator.gen_range(effective_min..=tx_max.0));
+            let random_engineering_value =
+                EngineeringF64::from_transmitted(random_tx, point.multiplier(), point.offset);
+            point.set_value(random_engineering_value)
         }) {
             Ok(_) => {
                 modified_point_count += 1;
@@ -187,15 +214,6 @@ fn modify_points(
     unvalidated_profile.into_validated()
 }
 
-fn set_random_ai_value(
-    point: &mut AiPoint,
-    random_number_generator: &mut impl Rng,
-) -> Result<(), ValidationErrors> {
-    let random_engineering_value =
-        random_number_generator.gen_range(point.eng_minimum().0..=point.eng_maximum().0);
-    point.set_value(EngineeringF64(random_engineering_value))
-}
-
 // ---------------------------------------------------------------------------
 // LowerBounds / UpperBounds
 // ---------------------------------------------------------------------------
@@ -209,6 +227,7 @@ fn set_ai_out_of_bounds(
     profile: Validated<PicsProfile>,
     direction: BoundsDirection,
 ) -> Result<Validated<PicsProfile>, ValidationErrors> {
+    let profile_index = ProfileIndex::from_profile(&profile);
     let mut unvalidated_profile = profile.into_unvalidated();
     let mut modified_point_count = 0;
 
@@ -231,61 +250,72 @@ fn set_ai_out_of_bounds(
             );
             continue;
         }
-        let engineering_maximum =
-            EngineeringF64::from_transmitted(point.maximum(), point.multiplier(), point.offset);
-        let engineering_minimum =
-            EngineeringF64::from_transmitted(point.minimum(), point.multiplier(), point.offset);
-        let extended_maximum = engineering_maximum + EngineeringF64(1.0);
-        let extended_minimum = engineering_minimum - EngineeringF64(1.0);
-        let maximum_transmission_value = TransmissionI32::preview_from_engineering(
-            extended_maximum,
-            point.multiplier(),
-            point.offset,
-        );
-        let minimum_transmission_value = TransmissionI32::preview_from_engineering(
-            extended_minimum,
-            point.multiplier(),
-            point.offset,
-        );
-
-        if maximum_transmission_value > i32::MAX as f64
-            || minimum_transmission_value < i32::MIN as f64
-        {
-            tracing::debug!(
-                "AI{}: the new limits [{}, {}] are outside the i32 range. The value does not change. Associated AO: '{}'",
-                point.point_index,
-                extended_minimum.0,
-                extended_maximum.0,
-                point.assoc_ao.unwrap_or_default()
-            );
+        if !profile_index.base_ai_indices.contains(&point.point_index) {
             continue;
         }
-
-        let value_outside_limits = match direction {
-            BoundsDirection::Lower => extended_minimum,
-            BoundsDirection::Upper => extended_maximum,
+        let Some(paired_ao) = profile_index
+            .ai_to_ao
+            .get(&point.point_index)
+            .and_then(|ao_idx| profile_index.ao_points.get(ao_idx))
+        else {
+            continue;
         };
 
+        let target_tx = match direction {
+            BoundsDirection::Lower => match paired_ao.minimum().0.checked_sub(1) {
+                Some(v) => TransmissionI32(v),
+                None => {
+                    tracing::debug!(
+                        "AI{}: paired AO{} minimum is i32::MIN; cannot step below lower bound.",
+                        point.point_index,
+                        paired_ao.point_index
+                    );
+                    continue;
+                }
+            },
+            BoundsDirection::Upper => match paired_ao.maximum().0.checked_add(1) {
+                Some(v) => TransmissionI32(v),
+                None => {
+                    tracing::debug!(
+                        "AI{}: paired AO{} maximum is i32::MAX; cannot step above upper bound.",
+                        point.point_index,
+                        paired_ao.point_index
+                    );
+                    continue;
+                }
+            },
+        };
+
+        let new_min_tx = point.minimum().min(target_tx);
+        let new_max_tx = point.maximum().max(target_tx);
+        let eng_min =
+            EngineeringF64::from_transmitted(new_min_tx, point.multiplier(), point.offset);
+        let eng_max =
+            EngineeringF64::from_transmitted(new_max_tx, point.multiplier(), point.offset);
+        let target_eng =
+            EngineeringF64::from_transmitted(target_tx, point.multiplier(), point.offset);
+
         if let Err(err) = unvalidated_profile.set_ai_point(&point, |p| {
-            p.set_eng_bounds(extended_minimum, extended_maximum)?;
-            p.set_value(value_outside_limits)
+            p.set_eng_bounds(eng_min, eng_max)?;
+            p.set_value(target_eng)
         }) {
             debug!(
-                "Cannot set either eng bounds or value for AI point '{}': {:?}. Associated AO: '{}'",
+                "Cannot set either eng bounds or value for AI point '{}': {:?}. Associated AO: 'AO{}'",
                 point.full_index(),
                 err,
-                point.assoc_ao.unwrap_or_default()
+                paired_ao.point_index
             );
             continue;
         }
 
         debug!(
-            "Set AI point '{}' to value '{}' outside its limits [{}, {}]. Associated AO: '{}'",
+            "Set AI point '{}' to out-of-bounds value '{}' (tx={}) relative to AO{} [{}, {}]",
             point.full_index(),
-            point.value(),
-            point.eng_minimum().0,
-            point.eng_maximum().0,
-            point.assoc_ao.unwrap_or_default()
+            target_eng,
+            target_tx,
+            paired_ao.point_index,
+            paired_ao.minimum(),
+            paired_ao.maximum()
         );
         modified_point_count += 1;
     }
@@ -893,6 +923,126 @@ mod tests {
                 TransmissionI32(i32::MAX),
                 "AO{} should not be i32::MAX after boundary preparation",
                 ao.point_index
+            );
+        }
+        // Read-only AI points must keep their original bounds untouched.
+        let orig_index = ProfileIndex::from_profile(&full_profile);
+        let res_index = ProfileIndex::from_profile(&result);
+        for (ai_idx, orig_ai) in &orig_index.ai_points {
+            if orig_index.base_ai_indices.contains(ai_idx)
+                && !orig_index.ai_to_ao.contains_key(ai_idx)
+            {
+                let res_ai = &res_index.ai_points[ai_idx];
+                assert_eq!(res_ai.minimum(), orig_ai.minimum());
+                assert_eq!(res_ai.maximum(), orig_ai.maximum());
+            }
+        }
+    }
+
+    #[test]
+    fn test_modify_points_leaves_read_only_ai_unchanged_and_respects_ao_bounds() {
+        let profile = load_full_profile();
+        let orig_index = ProfileIndex::from_profile(&profile);
+        for _ in 0..5 {
+            let modified =
+                update_profile(&ScenarioId::ModifyPoints, profile.clone(), &profile).unwrap();
+            let mod_index = ProfileIndex::from_profile(&modified);
+
+            for (ai_idx, orig_ai) in &orig_index.ai_points {
+                let mod_ai = &mod_index.ai_points[ai_idx];
+                if !orig_index.ai_to_ao.contains_key(ai_idx) {
+                    assert_eq!(
+                        mod_ai.value(),
+                        orig_ai.value(),
+                        "Read-only AI{ai_idx} must not be modified by ModifyPoints"
+                    );
+                } else if !is_multiplex_selector_ai(*ai_idx) {
+                    let ao_idx = orig_index.ai_to_ao[ai_idx];
+                    let ao = &orig_index.ao_points[&ao_idx];
+                    let tx = TransmissionI32::try_from_engineering(
+                        mod_ai.value(),
+                        mod_ai.multiplier(),
+                        mod_ai.offset,
+                    )
+                    .expect("valid transmission value");
+                    assert!(
+                        tx >= ao.minimum() && tx <= ao.maximum(),
+                        "AI{ai_idx} tx={tx} is outside paired AO{ao_idx} bounds [{}, {}]",
+                        ao.minimum(),
+                        ao.maximum()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_bounds_scenarios_leave_read_only_ai_and_bounds_unchanged() {
+        let base = prepare_base_profile_for_scenarios(
+            load_full_profile(),
+            &["lower_bounds".to_string(), "upper_bounds".to_string()],
+        )
+        .unwrap();
+        let orig_index = ProfileIndex::from_profile(&base);
+
+        for scenario in [ScenarioId::BelowLowerBounds, ScenarioId::AboveUpperBounds] {
+            let modified = update_profile(&scenario, base.clone(), &base).unwrap();
+            let mod_index = ProfileIndex::from_profile(&modified);
+            let mut out_of_bounds_count = 0usize;
+
+            for (ai_idx, orig_ai) in &orig_index.ai_points {
+                let mod_ai = &mod_index.ai_points[ai_idx];
+                if !orig_index.base_ai_indices.contains(ai_idx)
+                    || !orig_index.ai_to_ao.contains_key(ai_idx)
+                    || is_multiplex_selector_ai(*ai_idx)
+                {
+                    assert_eq!(
+                        mod_ai.value(),
+                        orig_ai.value(),
+                        "{scenario}: non-eligible AI{ai_idx} value must not change"
+                    );
+                    assert_eq!(
+                        mod_ai.minimum(),
+                        orig_ai.minimum(),
+                        "{scenario}: non-eligible AI{ai_idx} minimum must not change"
+                    );
+                    assert_eq!(
+                        mod_ai.maximum(),
+                        orig_ai.maximum(),
+                        "{scenario}: non-eligible AI{ai_idx} maximum must not change"
+                    );
+                } else if mod_ai.value() != orig_ai.value() {
+                    let ao_idx = orig_index.ai_to_ao[ai_idx];
+                    let ao = &orig_index.ao_points[&ao_idx];
+                    let tx = TransmissionI32::try_from_engineering(
+                        mod_ai.value(),
+                        mod_ai.multiplier(),
+                        mod_ai.offset,
+                    )
+                    .expect("valid transmission value");
+                    match scenario {
+                        ScenarioId::BelowLowerBounds => {
+                            assert_eq!(
+                                tx,
+                                TransmissionI32(ao.minimum().0 - 1),
+                                "AI{ai_idx} (paired with AO{ao_idx}) should be 1 LSB below AO min"
+                            );
+                        }
+                        ScenarioId::AboveUpperBounds => {
+                            assert_eq!(
+                                tx,
+                                TransmissionI32(ao.maximum().0 + 1),
+                                "AI{ai_idx} (paired with AO{ao_idx}) should be 1 LSB above AO max"
+                            );
+                        }
+                        _ => unreachable!(),
+                    }
+                    out_of_bounds_count += 1;
+                }
+            }
+            assert!(
+                out_of_bounds_count > 300,
+                "{scenario}: expected >300 AO-paired points set out of bounds, got {out_of_bounds_count}"
             );
         }
     }

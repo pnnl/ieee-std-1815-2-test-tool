@@ -1,4 +1,6 @@
-use common::conformance_testing::message_structure::TestName;
+use common::conformance_testing::message_structure::{
+    ScenarioId, TestName, is_multiplex_selector_ai, is_multiplex_selector_ao,
+};
 #[cfg(test)]
 use std::collections::HashSet;
 
@@ -8,8 +10,6 @@ use strum::IntoEnumIterator;
 
 use common::conformance_testing::point_lists;
 use common::profile::{PicsProfile, ProfileIndex};
-
-use crate::update_profile::{is_multiplex_selector_ai, is_multiplex_selector_ao};
 
 /// A single expected test result within a scenario.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -32,67 +32,6 @@ pub struct Scenario {
     pub expected_tests: Vec<ExpectedTest>,
 }
 
-/// Identifies a test scenario.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum ScenarioId {
-    Configuration,
-    ModifyPoints,
-    Unsupported,
-    BelowLowerBounds,
-    AboveUpperBounds,
-    MaxCurves,
-    MaxSchedules,
-    Functional,
-    FunctionalRepeat,
-}
-
-impl ScenarioId {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Configuration => "configuration",
-            Self::ModifyPoints => "modify_points",
-            Self::Unsupported => "unsupported",
-            Self::BelowLowerBounds => "lower_bounds",
-            Self::AboveUpperBounds => "upper_bounds",
-            Self::MaxCurves => "max_curves",
-            Self::MaxSchedules => "max_schedules",
-            Self::Functional => "functional",
-            Self::FunctionalRepeat => "functional_repeat",
-        }
-    }
-
-    /// Returns true if this scenario performs boundary testing that requires
-    /// headroom/footroom on base profile points (avoiding i32::MIN and i32::MAX saturation).
-    pub fn requires_boundary_headroom(&self) -> bool {
-        matches!(self, Self::BelowLowerBounds | Self::AboveUpperBounds)
-    }
-}
-
-impl std::fmt::Display for ScenarioId {
-    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        fmt.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for ScenarioId {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "configuration" => Ok(Self::Configuration),
-            "modify_points" => Ok(Self::ModifyPoints),
-            "unsupported" => Ok(Self::Unsupported),
-            "lower_bounds" => Ok(Self::BelowLowerBounds),
-            "upper_bounds" => Ok(Self::AboveUpperBounds),
-            "max_curves" => Ok(Self::MaxCurves),
-            "max_schedules" => Ok(Self::MaxSchedules),
-            "functional" => Ok(Self::Functional),
-            "functional_repeat" => Ok(Self::FunctionalRepeat),
-            other => Err(format!("Unknown scenario id: '{other}'")),
-        }
-    }
-}
-
 fn all_pass() -> Vec<ExpectedTest> {
     TestName::iter()
         .map(|id: TestName| ExpectedTest {
@@ -103,23 +42,13 @@ fn all_pass() -> Vec<ExpectedTest> {
         .collect()
 }
 
-fn all_fail() -> Vec<ExpectedTest> {
-    TestName::iter()
-        .map(|id: TestName| ExpectedTest {
-            test_id: id,
-            should_pass: false,
-            applicability_note: None,
-        })
-        .collect()
-}
-
-/// Bounds scenarios change AI values. AOs without a configured AI are written
-/// with a fallback value clamped to their normal range, so they are not eligible.
+/// Bounds scenarios change base/equipment AI values paired with an AO.
+/// Multiplexed curve/schedule AOs and AOs without a configured AI are not eligible.
 fn test_has_bounds_eligible_ao(test_id: &TestName, profile: &ProfileIndex) -> bool {
     points_for_test(test_id, profile).ao.iter().any(|ao| {
         !is_multiplex_selector_ao(ao.point_index)
             && profile.ao_to_ai.get(&ao.point_index).is_some_and(|ai| {
-                !is_multiplex_selector_ai(*ai) && profile.ai_points.contains_key(ai)
+                !is_multiplex_selector_ai(*ai) && profile.base_ai_indices.contains(ai)
             })
     })
 }
@@ -165,11 +94,11 @@ fn bounds_expected_tests(profile: &Validated<PicsProfile>) -> Vec<ExpectedTest> 
     let profile_index = ProfileIndex::from_profile(profile);
     TestName::iter()
         .map(|test_id| {
-            let should_pass = !test_has_bounds_eligible_ao(&test_id, &profile_index);
+            let applicable = test_has_bounds_eligible_ao(&test_id, &profile_index);
             ExpectedTest {
                 test_id,
-                should_pass,
-                applicability_note: should_pass
+                should_pass: true,
+                applicability_note: (!applicable)
                     .then(|| "Bounds check N/A: no eligible AO points.".to_string()),
             }
         })
@@ -215,49 +144,25 @@ pub fn configure_unsupported_expectations(
                 TestName::SCHED_002 => !unsupported_profile.ai.schedules.is_empty(),
                 _ => false,
             };
-            test.should_pass = points.ai.is_empty()
+            let not_applicable = points.ai.is_empty()
                 && points.bi.is_empty()
                 && points.ao.is_empty()
                 && points.bo.is_empty()
                 && !has_readback_checks;
-            test.applicability_note = test
-                .should_pass
-                .then(|| "Unsupported check N/A: no unsupported points.".to_string());
+            test.should_pass = true;
+            test.applicability_note =
+                not_applicable.then(|| "Unsupported check N/A: no unsupported points.".to_string());
         }
     }
     Ok(())
 }
 
 /// Generate the full list of test scenarios with expected outcomes derived from the
-/// given profile. The lower/upper bounds expected tests are computed dynamically:
-/// only tests with AO writes driven by configured AI values are eligible to fail.
+/// given profile. Conformance tests directly evaluate expected conformant behavior per
+/// point for each scenario, so every automated test expects `should_pass: true`, with
+/// `applicability_note` marking tests where bounds/unsupported checks do not apply.
 pub fn generate_scenarios(profile: &Validated<PicsProfile>) -> Vec<Scenario> {
     let bounds_expected_tests = bounds_expected_tests(profile);
-
-    let curve_expected_tests: Vec<ExpectedTest> = TestName::iter()
-        .map(|test_id| {
-            let should_pass = !matches!(
-                test_id,
-                TestName::CURVE_001 | TestName::CURVE_002 | TestName::CURVE_003
-            );
-            ExpectedTest {
-                test_id,
-                should_pass,
-                applicability_note: None,
-            }
-        })
-        .collect();
-
-    let schedule_expected_tests: Vec<ExpectedTest> = TestName::iter()
-        .map(|test_id| {
-            let should_pass = !matches!(test_id, TestName::SCHED_001 | TestName::SCHED_002);
-            ExpectedTest {
-                test_id,
-                should_pass,
-                applicability_note: None,
-            }
-        })
-        .collect();
 
     vec![
         Scenario {
@@ -280,21 +185,21 @@ pub fn generate_scenarios(profile: &Validated<PicsProfile>) -> Vec<Scenario> {
             id: ScenarioId::Unsupported.as_str().to_string(),
             name: "Unsupported".to_string(),
             description: "Attempt to modify all points that are not supported.".to_string(),
-            expected_tests: all_fail(),
+            expected_tests: all_pass(),
         },
         Scenario {
             id: ScenarioId::BelowLowerBounds.as_str().to_string(),
             name: "Lower Bounds".to_string(),
-            description: "Attempt to modify all points outside their minimum values. \
-                Only tests with eligible AO points are expected to fail."
+            description: "Attempt to modify all points outside their minimum values and verify \
+                the outstation rejects out-of-bounds writes without updating readbacks."
                 .to_string(),
             expected_tests: bounds_expected_tests.clone(),
         },
         Scenario {
             id: ScenarioId::AboveUpperBounds.as_str().to_string(),
             name: "Upper Bounds".to_string(),
-            description: "Attempt to modify all points outside their maximum values. \
-                Only tests with eligible AO points are expected to fail."
+            description: "Attempt to modify all points outside their maximum values and verify \
+                the outstation rejects out-of-bounds writes without updating readbacks."
                 .to_string(),
             expected_tests: bounds_expected_tests,
         },
@@ -302,13 +207,13 @@ pub fn generate_scenarios(profile: &Validated<PicsProfile>) -> Vec<Scenario> {
             id: ScenarioId::MaxCurves.as_str().to_string(),
             name: "Max Curves".to_string(),
             description: "Attempt to add more than the maximum number of curves.".to_string(),
-            expected_tests: curve_expected_tests,
+            expected_tests: all_pass(),
         },
         Scenario {
             id: ScenarioId::MaxSchedules.as_str().to_string(),
             name: "Max Schedules".to_string(),
             description: "Attempt to add more than the maximum number of schedules.".to_string(),
-            expected_tests: schedule_expected_tests,
+            expected_tests: all_pass(),
         },
         Scenario {
             id: ScenarioId::Functional.as_str().to_string(),
@@ -418,14 +323,14 @@ mod tests {
             .iter()
             .find(|scenario| scenario.id == "unsupported")
             .expect("unsupported scenario");
-        let failures: HashSet<_> = unsupported
+        let applicable: HashSet<_> = unsupported
             .expected_tests
             .iter()
-            .filter(|test| !test.should_pass)
+            .filter(|test| test.applicability_note.is_none())
             .map(|test| test.test_id)
             .collect();
         assert_eq!(
-            failures,
+            applicable,
             HashSet::from([
                 TestName::MON_001,
                 TestName::RESIDUAL,
@@ -437,7 +342,7 @@ mod tests {
             ])
         );
         for test in &unsupported.expected_tests {
-            assert_eq!(test.applicability_note.is_some(), test.should_pass);
+            assert!(test.should_pass);
         }
         assert_eq!(
             scenarios
@@ -452,29 +357,34 @@ mod tests {
     }
 
     #[test]
-    fn test_lower_bounds_cvar_fails() {
+    fn test_lower_bounds_cvar_is_applicable() {
         let profile = load_default_profile();
         let scenarios = generate_scenarios(&profile);
         let lower = scenarios.iter().find(|s| s.id == "lower_bounds").unwrap();
         let cvar = lower
             .expected_tests
             .iter()
-            .find(|t| t.test_id == TestName::CVAR_001);
-        // CVAR_001 has AO points → should fail
-        assert_eq!(cvar.map(|t| t.should_pass), Some(false));
+            .find(|t| t.test_id == TestName::CVAR_001)
+            .unwrap();
+        assert!(cvar.should_pass);
+        assert!(cvar.applicability_note.is_none());
     }
 
     #[test]
-    fn test_lower_bounds_mon_passes() {
+    fn test_lower_bounds_mon_is_not_applicable() {
         let profile = load_default_profile();
         let scenarios = generate_scenarios(&profile);
         let lower = scenarios.iter().find(|s| s.id == "lower_bounds").unwrap();
         let mon = lower
             .expected_tests
             .iter()
-            .find(|t| t.test_id == TestName::MON_001);
-        // MON_001 has no AO points → should pass
-        assert_eq!(mon.map(|t| t.should_pass), Some(true));
+            .find(|t| t.test_id == TestName::MON_001)
+            .unwrap();
+        assert!(mon.should_pass);
+        assert_eq!(
+            mon.applicability_note.as_deref(),
+            Some("Bounds check N/A: no eligible AO points.")
+        );
     }
 
     #[test]
@@ -516,7 +426,7 @@ mod tests {
     }
 
     #[test]
-    fn test_bounds_applicability_and_expected_failures() {
+    fn test_bounds_applicability_and_expected_outcomes() {
         let scenarios = generate_scenarios(&load_default_profile());
         for scenario in &scenarios {
             if !matches!(scenario.id.as_str(), "lower_bounds" | "upper_bounds") {
@@ -524,19 +434,19 @@ mod tests {
                     scenario
                         .expected_tests
                         .iter()
-                        .all(|t| t.applicability_note.is_none())
+                        .all(|t| t.applicability_note.is_none() && t.should_pass)
                 );
                 continue;
             }
 
-            let expected_failures: HashSet<_> = scenario
+            let applicable_tests: HashSet<_> = scenario
                 .expected_tests
                 .iter()
-                .filter(|t| !t.should_pass)
+                .filter(|t| t.applicability_note.is_none())
                 .map(|t| t.test_id)
                 .collect();
             assert_eq!(
-                expected_failures,
+                applicable_tests,
                 HashSet::from([
                     TestName::RESIDUAL,
                     TestName::CONN_001,
@@ -562,16 +472,15 @@ mod tests {
                     TestName::WV_001,
                     TestName::PFC_001,
                     TestName::PSIG_001,
-                    TestName::SCHED_001,
-                    TestName::SCHED_002,
                 ])
             );
 
-            // Covers MON/ALARM (no AO points) and CURVE tests (selectors only).
+            // Covers MON/ALARM (no AO points), CURVE tests (selectors only), and SCHED tests (multiplexed).
             for test in &scenario.expected_tests {
+                assert!(test.should_pass);
                 assert_eq!(
                     test.applicability_note.as_deref(),
-                    test.should_pass
+                    (!applicable_tests.contains(&test.test_id))
                         .then_some("Bounds check N/A: no eligible AO points.")
                 );
             }

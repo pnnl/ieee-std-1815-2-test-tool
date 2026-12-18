@@ -80,9 +80,9 @@ mod tests {
             .ao
             .points
             .retain(|point| point.point_index != 3);
-        for (profile, residual_should_pass) in [
-            (full_profile.into_unvalidated(), true),
-            (partial_profile, false),
+        for (profile, residual_is_applicable) in [
+            (full_profile.into_unvalidated(), false),
+            (partial_profile, true),
         ] {
             let response = client.post("/").body_json(&profile).send().await;
             response.assert_status_is_ok();
@@ -92,9 +92,9 @@ mod tests {
                 .find(|scenario| scenario.id == "unsupported")
                 .expect("unsupported scenario");
             for test in &unsupported.expected_tests {
-                let expected_pass = test.test_id != TestName::RESIDUAL || residual_should_pass;
-                assert_eq!(test.should_pass, expected_pass, "{}", test.test_id);
-                assert_eq!(test.applicability_note.is_some(), expected_pass);
+                let expect_note = test.test_id != TestName::RESIDUAL || !residual_is_applicable;
+                assert!(test.should_pass, "{}", test.test_id);
+                assert_eq!(test.applicability_note.is_some(), expect_note);
             }
         }
     }
