@@ -27,6 +27,14 @@ export type LogSource = ProcessName | 'web_client'
 
 export type LogEntry = {
   id: string
+  // True when the producer marks an entry as troubleshooting detail rather
+  // than part of the run summary (e.g. a raw per-test result line).
+  diagnostic?: boolean
+  // Preserves the warning level when the summary strips the tracing prefix.
+  severity?: 'warning'
+  repeatCount?: number
+  warningExamples?: { indexes: string[]; more: number }
+  warningScope?: number
   timestamp: string
   source: LogSource
   message: string
@@ -35,6 +43,7 @@ export type LogEntry = {
 type TestRunnerLogMessage = {
   event_type: 'log'
   message: string
+  diagnostic?: boolean
 }
 
 // `scenario_id` and `scenario_name` are present on per-scenario events but

@@ -6,6 +6,8 @@
 //! - Conformance events are parsed from stdout (`MESA_CONFORMANCE_EVENT:{json}`)
 //! - Events are forwarded through broadcast channels to SSE clients
 
+use super::job_service::{RunHistory, emit_run_event};
+
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -211,6 +213,7 @@ fn spawn_binary(
     cancel_token: CancellationToken,
     forward_logs: bool,
     expected_outcomes: Arc<HashMap<(String, TestName), bool>>,
+    run_history: RunHistory,
 ) -> Result<(Child, JoinHandle<()>, JoinHandle<()>), String> {
     let mut child = cmd
         .stdout(Stdio::piped())
@@ -236,6 +239,7 @@ fn spawn_binary(
         false,
         forward_logs,
         expected_outcomes.clone(),
+        run_history.clone(),
     ));
 
     let stderr_handle = tokio::spawn(stream_output(
@@ -248,6 +252,7 @@ fn spawn_binary(
         true,
         forward_logs,
         expected_outcomes,
+        run_history,
     ));
 
     Ok((child, stdout_handle, stderr_handle))
@@ -259,7 +264,8 @@ fn spawn_binary(
 ///
 /// `reference-outstation` is TCP-only and its CLI accepts `--local`,
 /// `--profile`, and `--log-level`.
-pub fn spawn_outstation(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_outstation(
     job_id: &str,
     local_addr: &str,
     profile_path: &str,
@@ -267,6 +273,7 @@ pub fn spawn_outstation(
     cancel_token: CancellationToken,
     forward_logs: bool,
     expected_outcomes: Arc<HashMap<(String, TestName), bool>>,
+    run_history: RunHistory,
 ) -> Result<(Child, JoinHandle<()>, JoinHandle<()>), String> {
     let binary = find_binary("reference-outstation", "REFERENCE_OUTSTATION_BIN");
     info!("Spawning outstation binary: {binary} --local {local_addr} --profile {profile_path}");
@@ -289,6 +296,7 @@ pub fn spawn_outstation(
         cancel_token,
         forward_logs,
         expected_outcomes,
+        run_history,
     )
 }
 
@@ -297,7 +305,7 @@ pub fn spawn_outstation(
 /// Returns the child process handle and task handles for stdout/stderr streaming.
 /// The caller can write to `child.stdin` to send commands.
 #[allow(clippy::too_many_arguments)]
-pub fn spawn_control_station(
+pub(crate) fn spawn_control_station(
     job_id: &str,
     outstation_ip: &str,
     outstation_port: u16,
@@ -306,6 +314,7 @@ pub fn spawn_control_station(
     cancel_token: CancellationToken,
     forward_logs: bool,
     expected_outcomes: Arc<HashMap<(String, TestName), bool>>,
+    run_history: RunHistory,
 ) -> Result<(Child, JoinHandle<()>, JoinHandle<()>), String> {
     let binary = find_binary("reference-control-station", "REFERENCE_CONTROL_STATION_BIN");
 
@@ -342,6 +351,7 @@ pub fn spawn_control_station(
         cancel_token,
         forward_logs,
         expected_outcomes,
+        run_history,
     )
 }
 
@@ -510,6 +520,7 @@ async fn stream_output<R: tokio::io::AsyncRead + Unpin>(
     skip_conformance: bool,
     forward_logs: bool,
     expected_outcomes: Arc<HashMap<(String, TestName), bool>>,
+    run_history: RunHistory,
 ) {
     info!(
         job_id = %job_id,
@@ -583,7 +594,7 @@ async fn stream_output<R: tokio::io::AsyncRead + Unpin>(
                                     "stream_output: found MESA_CONFORMANCE_EVENT, parsing JSON"
                                 );
 
-                                handle_conformance_event(json_str, &job_id, &source, &event_tx, &expected_outcomes);
+                                handle_conformance_event(json_str, &job_id, &source, &event_tx, &expected_outcomes, &run_history);
                                 continue;
                             }
                         }
@@ -637,6 +648,7 @@ fn handle_conformance_event(
     source: &str,
     event_tx: &broadcast::Sender<JobEvent>,
     expected_outcomes: &HashMap<(String, TestName), bool>,
+    run_history: &RunHistory,
 ) {
     // Parse and forward as conformance_test_result event.
     match serde_json::from_str::<serde_json::Value>(json_str) {
@@ -656,7 +668,7 @@ fn handle_conformance_event(
             let log_msg = format_conformance_log(&parsed, should_pass);
             let event =
                 super::job_service::make_event("conformance_test_result", source, job_id, parsed);
-            let send_result = event_tx.send(event);
+            let send_result = emit_run_event(run_history, event_tx, event);
             debug!(
                 job_id = %job_id,
                 source = %source,
@@ -667,7 +679,7 @@ fn handle_conformance_event(
                 "log",
                 "test_runner",
                 job_id,
-                serde_json::json!({"message": log_msg}),
+                serde_json::json!({"message": log_msg, "diagnostic": true}),
             );
             let _ = event_tx.send(log_event);
         }
@@ -1015,6 +1027,7 @@ mod tests {
             false,
             true,
             expected_outcomes,
+            RunHistory::default(),
         ));
 
         // Wait for task to finish (input is finite)
@@ -1081,6 +1094,7 @@ mod tests {
             true, // skip conformance
             true,
             Arc::new(HashMap::new()),
+            RunHistory::default(),
         ));
 
         handle.await.unwrap();
@@ -1117,6 +1131,7 @@ mod tests {
             true,
             true,
             Arc::new(HashMap::new()),
+            RunHistory::default(),
         ));
 
         handle.await.unwrap();
@@ -1152,6 +1167,7 @@ mod tests {
             true,
             true,
             Arc::new(HashMap::new()),
+            RunHistory::default(),
         ));
 
         handle.await.unwrap();
@@ -1189,6 +1205,7 @@ mod tests {
             true,
             true,
             Arc::new(HashMap::new()),
+            RunHistory::default(),
         ));
 
         // Cancel after a short delay
@@ -1221,6 +1238,7 @@ mod tests {
             false,
             true,
             Arc::new(HashMap::new()),
+            RunHistory::default(),
         ));
 
         handle.await.unwrap();
@@ -1257,6 +1275,7 @@ mod tests {
             false,
             true,
             Arc::new(HashMap::new()),
+            RunHistory::default(),
         ));
 
         handle.await.unwrap();

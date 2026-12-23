@@ -6,7 +6,9 @@ import {
 import type { TestRunnerEvent } from './types'
 
 type MockedCallbacks = {
-  [K in keyof EventDispatchCallbacks]: Mock<EventDispatchCallbacks[K]>
+  [K in keyof EventDispatchCallbacks]: Mock<
+    NonNullable<EventDispatchCallbacks[K]>
+  >
 }
 
 function makeCallbacks(): MockedCallbacks {

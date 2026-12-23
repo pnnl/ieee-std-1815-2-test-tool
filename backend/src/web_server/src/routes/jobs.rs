@@ -70,11 +70,7 @@ pub async fn job_events(
         .await
         .map_err(|e| poem::Error::from_string(e, poem::http::StatusCode::NOT_FOUND))?;
 
-    // Replay the snapshot of current per-process statuses first so the
-    // late-arriving subscriber sees the right pill values immediately.
-    // `tokio::sync::broadcast` does not retain history, so without this
-    // any `status_update` emitted before the EventSource attached would
-    // be lost forever (the bug this fix targets).
+    // Catch up on retained events before reading the live broadcast.
     let replay_stream = stream::iter(
         replay
             .into_iter()

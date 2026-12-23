@@ -8,7 +8,15 @@ import {
   ProcessStatus,
   ProcessStatusMap,
   LogEntry,
+  TestRunnerScenarioStatusMessage,
+  isStatusMessage,
 } from './types'
+import {
+  formatLogAnnotation,
+  formatScenarioOutcome,
+  formatUnexpectedResult,
+  summarizeLogs,
+} from './runLog'
 import { dispatchTestRunnerEvent } from './eventDispatch'
 import { formatLogsForDownload, getSourceLabel } from './downloadLogs'
 import { triggerBundleDownload } from './exportBundle'
@@ -62,10 +70,19 @@ function TestRunnerTab({
   )
   const [jobId, setJobId] = useState<string | null>(null)
   const [logs, setLogs] = useState<LogEntry[]>([])
+  const [logStart, setLogStart] = useState(0)
+  const [showDiagnostics, setShowDiagnostics] = useState(false)
+  const [activeScenario, setActiveScenario] = useState<Scenario | null>(null)
+  const warningScope = useRef(0)
+  const activeScenarioRef = useRef<Scenario | null>(null)
+  const scenarioTerminals = useRef(new Set<string>())
+  const runScenarios = useRef<Scenario[]>([])
+  const resultsRef = useRef<Record<string, ConformanceTestResult>>({})
   const [logFilter, setLogFilter] = useState('')
   const [selectedSources, setSelectedSources] = useState<Set<LogSource>>(
     new Set(),
   )
+  const [isStopping, setIsStopping] = useState(false)
   const [isConnecting, setIsConnecting] = useState(false)
   const eventSourceRef = useRef<EventSource | null>(null)
   const logContainerRef = useRef<HTMLDivElement | null>(null)
@@ -101,7 +118,10 @@ function TestRunnerTab({
   }
 
   const normalizedLogFilter = logFilter.toLowerCase()
-  const filteredLogs = logs.filter(
+  const visibleLogs = logs.slice(logStart)
+  const filteredLogs = (
+    showDiagnostics ? visibleLogs : summarizeLogs(visibleLogs)
+  ).filter(
     (log) =>
       (selectedSources.size === 0 || selectedSources.has(log.source)) &&
       log.message.toLowerCase().includes(normalizedLogFilter),
@@ -169,8 +189,18 @@ function TestRunnerTab({
 
     setIsConnecting(true)
     setLogs([])
+    setLogStart(0)
+    setJobId(null)
     logIdCounterRef.current = 0
     setTestResults({})
+    resultsRef.current = {}
+    setActiveScenario(null)
+    activeScenarioRef.current = null
+    warningScope.current = 0
+    scenarioTerminals.current.clear()
+    runScenarios.current = scenarios.filter(
+      ({ id }) => enabledScenarios[id] === true,
+    )
     setProcessStatus('test_runner', 'starting')
 
     try {
@@ -228,13 +258,20 @@ function TestRunnerTab({
 
           if (
             eventData.event_type === 'status_update' &&
-            eventData.message.event_type === 'status_update' &&
-            eventData.message.process === 'test_runner' &&
-            eventData.message.status === 'finished'
+            isStatusMessage(eventData.message) &&
+            eventData.message.process === 'test_runner'
           ) {
-            eventSourceRef.current?.close()
-            eventSourceRef.current = null
-            addLog('web_client', 'All scenarios finished.')
+            const { status } = eventData.message
+            if (
+              status === 'finished' ||
+              status === 'error' ||
+              status === 'stopped'
+            ) {
+              finishRun(status)
+              eventSource.close()
+              eventSourceRef.current = null
+              setIsConnecting(false)
+            }
           }
         } catch (e) {
           console.error('Failed to parse event:', e)
@@ -255,7 +292,10 @@ function TestRunnerTab({
           'web_client',
           `Test-runner event stream failed (connection state: ${connectionState}; your internet connection: ${navigator.onLine}).`,
         )
+        eventSourceRef.current = null
         setIsConnecting(false)
+        setProcessStatus('test_runner', 'error')
+        finishRun('interrupted')
       }
     } catch (error) {
       const errorMessage =
@@ -263,19 +303,28 @@ function TestRunnerTab({
       toast.error('Error starting test runner: ' + errorMessage)
       setIsConnecting(false)
       setProcessStatus('test_runner', 'error')
+      addLog('test_runner', `Setup failed: ${errorMessage}`)
+      finishRun('error')
     }
   }
 
   const handleEvent = (eventData: TestRunnerEvent) => {
     dispatchTestRunnerEvent(eventData, {
       addLog,
+      recordScenarioStatus,
       setProcessStatus,
-      recordConformanceResult: (result: ConformanceTestResult) => {
+      recordConformanceResult: (result) => {
         const resultKey = `${result.scenario_id}:${result.test}`
-        setTestResults((prev) => ({
-          ...prev,
-          [resultKey]: result,
-        }))
+        const previous = resultsRef.current[resultKey]
+        resultsRef.current = { ...resultsRef.current, [resultKey]: result }
+        setTestResults(resultsRef.current)
+        const scenario = runScenarios.current.find(
+          ({ id }) => id === result.scenario_id,
+        )
+        if (scenario && previous?.passed !== result.passed) {
+          const message = formatUnexpectedResult(scenario, result)
+          if (message) addLog('test_runner', message)
+        }
       },
       warnUnknown: (data) => {
         console.warn('Unknown event type or malformed message:', data)
@@ -283,13 +332,102 @@ function TestRunnerTab({
     })
   }
 
-  const addLog = (source: LogSource, message: string) => {
+  function addLog(source: LogSource, message: string, diagnostic?: boolean) {
     const timestamp = new Date().toLocaleTimeString()
     const id = `${Date.now()}-${logIdCounterRef.current++}`
-    setLogs((prev) => [...prev, { id, timestamp, source, message }])
+    const entry = {
+      id,
+      timestamp,
+      source,
+      message,
+      ...(warningScope.current ? { warningScope: warningScope.current } : {}),
+      ...(diagnostic ? { diagnostic } : {}),
+    }
+    setLogs((prev) => [...prev, entry])
+  }
+
+  function endScenario(scenario: Scenario, outcome: string, reason?: string) {
+    if (scenarioTerminals.current.has(scenario.id)) return
+    scenarioTerminals.current.add(scenario.id)
+    if (activeScenarioRef.current?.id === scenario.id) {
+      activeScenarioRef.current = null
+      warningScope.current++
+      setActiveScenario(null)
+    }
+    addLog(
+      'test_runner',
+      formatScenarioOutcome(scenario, resultsRef.current, outcome, reason),
+    )
+  }
+
+  function recordScenarioStatus(event: TestRunnerScenarioStatusMessage) {
+    const scenario = runScenarios.current.find(
+      ({ id }) => id === event.scenario_id,
+    )
+    if (!scenario) {
+      if (event.status !== 'all_complete') {
+        addLog(
+          'test_runner',
+          `${event.scenario_name ? `[${event.scenario_name}] ` : ''}${event.status}${event.message ? `: ${event.message}` : ''}`,
+        )
+      }
+      return
+    }
+    switch (event.status) {
+      case 'starting':
+        warningScope.current++
+        activeScenarioRef.current = scenario
+        setActiveScenario(scenario)
+        addLog(
+          'test_runner',
+          `[${scenario.name}] Starting — ${scenario.description}`,
+        )
+        break
+      case 'complete':
+        endScenario(scenario, 'Finished')
+        break
+      case 'timeout':
+        endScenario(scenario, 'Timed out', event.message)
+        break
+      case 'error':
+        endScenario(scenario, 'Did not run (setup failed)', event.message)
+        break
+      default:
+        addLog(
+          'test_runner',
+          `[${scenario.name}] ${event.status}${event.message ? `: ${event.message}` : ''}`,
+        )
+    }
+  }
+
+  function finishRun(status: 'finished' | 'error' | 'stopped' | 'interrupted') {
+    const active = activeScenarioRef.current
+    if (active)
+      endScenario(active, status === 'stopped' ? 'Stopped' : 'Interrupted')
+    for (const scenario of runScenarios.current) {
+      if (!scenarioTerminals.current.has(scenario.id)) {
+        endScenario(
+          scenario,
+          status === 'error'
+            ? 'Did not run (run setup failed)'
+            : status === 'stopped'
+              ? 'Did not run (run stopped)'
+              : 'No scenario outcome received',
+        )
+      }
+    }
+    const summary = {
+      finished: 'Test run ended.',
+      error: 'Test run could not start. See the setup messages above.',
+      stopped: 'Test runner stopped.',
+      interrupted:
+        'Run outcome unknown: connection to the test runner was lost.',
+    }
+    addLog('test_runner', summary[status])
   }
 
   const handleStop = async () => {
+    setIsStopping(true)
     setProcessStatus('test_runner', 'stopping')
 
     try {
@@ -297,29 +435,25 @@ function TestRunnerTab({
         method: 'DELETE',
       })
 
-      if (!response.ok) {
-        setProcessStatus('test_runner', 'error')
-        throw new Error('Failed to stop job')
-      } else {
-        setProcessStatus('test_runner', 'stopped')
-        setProcessStatus('control_station', 'stopped')
-        setProcessStatus('outstation', 'stopped')
-      }
+      if (!response.ok) throw new Error('Failed to stop job')
+      setProcessStatus('test_runner', 'stopped')
+      setProcessStatus('control_station', 'stopped')
+      setProcessStatus('outstation', 'stopped')
+      if (eventSourceRef.current) finishRun('stopped')
     } catch (error) {
-      setProcessStatus('test_runner', 'error')
-      toast.error(
+      if (eventSourceRef.current) setProcessStatus('test_runner', 'running')
+      const message =
         'Error stopping job: ' +
-          (error instanceof Error ? error.message : 'Unknown error'),
-      )
-    } finally {
-      if (eventSourceRef.current) {
-        eventSourceRef.current.close()
-        eventSourceRef.current = null
-      }
-      addLog('web_client', 'Test runner stopped.')
-      setJobId(null)
-      setIsConnecting(false)
+        (error instanceof Error ? error.message : 'Unknown error')
+      addLog('test_runner', message)
+      toast.error(message)
+      setIsStopping(false)
+      return
     }
+    eventSourceRef.current?.close()
+    eventSourceRef.current = null
+    setIsConnecting(false)
+    setIsStopping(false)
   }
 
   // Derived runner state: hoisted above the handlers so handleToggleTestRun,
@@ -329,8 +463,9 @@ function TestRunnerTab({
     runnerStatus === 'running' ||
     runnerStatus === 'starting' ||
     runnerStatus === 'started'
-  // hasResults gates both the handleDownload guard and the Download button disabled prop.
-  const hasResults = Object.keys(testResults).length > 0
+  const canDownload =
+    Object.keys(testResults).length > 0 ||
+    ['finished', 'error', 'stopped'].includes(runnerStatus)
 
   const handleToggleTestRun = async () => {
     if (runnerActive || isConnecting) {
@@ -359,26 +494,17 @@ function TestRunnerTab({
   }
 
   const handleClearLogs = () => {
-    setLogs([])
-    logIdCounterRef.current = 0
+    setLogStart(logs.length)
   }
 
   const handleDownload = () => {
-    // Guard: button is disabled when hasResults is false, but guard here too
-    // against any race where React state has not flushed yet.
-    if (!hasResults) return
-    // Only include scenarios that were enabled for the run, matching the
-    // predicate handleStart sends as scenario_ids. Disabled scenarios have no
-    // results, so including them would inflate summary.pending and add phantom
-    // scenario entries to results.json and report.md.
-    const enabledForRun = scenarios.filter(
-      (s) => enabledScenarios[s.id] !== false,
-    )
+    if (!canDownload) return
     try {
       triggerBundleDownload({
-        scenarios: enabledForRun,
+        scenarios: runScenarios.current,
         results: testResults,
-        logs,
+        logs: summarizeLogs(logs),
+        diagnosticLogs: logs,
         profileData,
         profileName: currentProfileName,
         jobId,
@@ -459,7 +585,9 @@ function TestRunnerTab({
     <ListVideo size={24} aria-hidden="true" />
   )
 
-  const getLogMessageColor = (message: string) => {
+  const getLogMessageColor = ({ message, severity }: LogEntry) => {
+    if (severity === 'warning') return '#ffc852'
+
     // The runner's marker accounts for expected failures; honor it before
     // checking status words or diagnostic text in the message.
     if (message.startsWith('[x] ')) {
@@ -523,7 +651,7 @@ function TestRunnerTab({
               <button
                 className={`${styles.btn} ${styles.startStopButton} ${runnerActive ? styles.btnDanger : styles.btnSuccess}`}
                 onClick={handleToggleTestRun}
-                disabled={isConnecting}
+                disabled={isConnecting || isStopping}
                 aria-label={
                   runnerActive ? 'Stop test run' : START_TEST_RUN_LABEL
                 }
@@ -603,6 +731,15 @@ function TestRunnerTab({
                 value={logFilter}
                 onChange={(event) => setLogFilter(event.target.value)}
               />
+              <Button
+                variant="outline"
+                size="xs"
+                onClick={() => setShowDiagnostics(!showDiagnostics)}
+              >
+                {showDiagnostics
+                  ? 'Hide full diagnostics'
+                  : 'Show full diagnostics'}
+              </Button>
               <span style={{ display: 'flex', gap: '8px' }}>
                 <Button
                   variant="outline"
@@ -616,7 +753,7 @@ function TestRunnerTab({
                   variant="outline"
                   size="xs"
                   onClick={handleDownload}
-                  disabled={!hasResults}
+                  disabled={!canDownload}
                 >
                   <Download aria-hidden="true" /> Download
                 </Button>
@@ -624,14 +761,26 @@ function TestRunnerTab({
                   variant="outline"
                   size="xs"
                   onClick={handleClearLogs}
-                  disabled={logs.length === 0}
+                  disabled={visibleLogs.length === 0}
                 >
                   <X aria-hidden="true" /> Clear Logs
                 </Button>
               </span>
             </div>
+            {activeScenario && (
+              <p>
+                [{activeScenario.name}]{' '}
+                {
+                  activeScenario.expected_tests.filter(
+                    ({ test_id }) =>
+                      testResults[`${activeScenario.id}:${test_id}`],
+                  ).length
+                }
+                /{activeScenario.expected_tests.length} results received
+              </p>
+            )}
             <div className={styles.logContainer} ref={logContainerRef}>
-              {logs.length === 0 ? (
+              {visibleLogs.length === 0 ? (
                 <div className={styles.logEmpty}>
                   <p>
                     No logs yet. Click &quot;{START_TEST_RUN_LABEL}&quot; to
@@ -643,25 +792,41 @@ function TestRunnerTab({
                   <p>No logs match the selected filters.</p>
                 </div>
               ) : (
-                filteredLogs.map((log) => (
-                  <div
-                    key={log.id}
-                    className={`${styles.logEntry} ${getSourceClass(log.source)}`}
-                  >
-                    <span className={styles.logTimestamp}>{log.timestamp}</span>{' '}
-                    <span
-                      className={`${styles.logSource} ${getSourceClass(log.source)}`}
+                filteredLogs.map((log) => {
+                  const annotation = formatLogAnnotation(log)
+                  return (
+                    <div
+                      key={log.id}
+                      className={`${styles.logEntry} ${getSourceClass(log.source)}`}
                     >
-                      [{getSourceLabel(log.source)}]
-                    </span>{' '}
-                    <span
-                      style={{ color: getLogMessageColor(log.message) }}
-                      className={styles.logMessage}
-                    >
-                      {log.message}
-                    </span>
-                  </div>
-                ))
+                      <span className={styles.logTimestamp}>
+                        {log.timestamp}
+                      </span>{' '}
+                      <span
+                        className={`${styles.logSource} ${getSourceClass(log.source)}`}
+                      >
+                        [{getSourceLabel(log.source)}]
+                      </span>{' '}
+                      <span
+                        style={{ color: getLogMessageColor(log) }}
+                        className={styles.logMessage}
+                      >
+                        {log.message}
+                      </span>
+                      {annotation ? (
+                        <>
+                          {' '}
+                          <span
+                            className={styles.logAnnotation}
+                            title="Added by the test runner"
+                          >
+                            [{annotation}]
+                          </span>
+                        </>
+                      ) : null}
+                    </div>
+                  )
+                })
               )}
             </div>
           </div>

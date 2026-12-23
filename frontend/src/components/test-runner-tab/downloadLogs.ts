@@ -1,3 +1,4 @@
+import { formatLogAnnotation } from './runLog'
 import type { LogEntry, LogSource } from './types'
 
 /**
@@ -35,7 +36,8 @@ export function getSourceLabel(source: LogSource): string {
  */
 export function formatLine(log: LogEntry): string {
   const sanitized = log.message.replace(/[\r\n]+/g, ' ')
-  return `${log.timestamp} [${getSourceLabel(log.source)}] ${sanitized}`
+  const annotation = formatLogAnnotation(log)
+  return `${log.timestamp} [${getSourceLabel(log.source)}] ${sanitized}${annotation ? ` [Test runner: ${annotation}]` : ''}`
 }
 
 /**

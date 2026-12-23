@@ -11,7 +11,8 @@ import {
 } from './types'
 
 export interface EventDispatchCallbacks {
-  addLog: (source: LogSource, message: string) => void
+  addLog: (source: LogSource, message: string, diagnostic?: boolean) => void
+  recordScenarioStatus?: (message: TestRunnerScenarioStatusMessage) => void
   setProcessStatus: (process: ProcessName, status: ProcessStatus) => void
   recordConformanceResult: (result: ConformanceTestResult) => void
   warnUnknown: (eventData: TestRunnerEvent) => void
@@ -59,7 +60,11 @@ export function dispatchTestRunnerEvent(
     'message' in message &&
     typeof message.message === 'string'
   ) {
-    callbacks.addLog(source, message.message)
+    if ('diagnostic' in message && message.diagnostic === true) {
+      callbacks.addLog(source, message.message, true)
+    } else {
+      callbacks.addLog(source, message.message)
+    }
     return
   }
 
@@ -77,7 +82,8 @@ export function dispatchTestRunnerEvent(
   }
 
   if (event_type === 'scenario_status' && isScenarioStatusMessage(message)) {
-    callbacks.addLog('test_runner', formatScenarioStatusLog(message))
+    if (callbacks.recordScenarioStatus) callbacks.recordScenarioStatus(message)
+    else callbacks.addLog('test_runner', formatScenarioStatusLog(message))
     return
   }
 

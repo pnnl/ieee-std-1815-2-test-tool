@@ -30,6 +30,7 @@ export interface BundleInput {
   scenarios: Scenario[]
   results: Record<string, ConformanceTestResult>
   logs: LogEntry[]
+  diagnosticLogs?: LogEntry[]
   profileData: PicsProfile
   profileName: string | null
   jobId: string | null
@@ -199,6 +200,7 @@ export function buildReportMarkdown(input: BundleInput): string {
   lines.push(`- Generated: ${now}`)
   if (jobId) lines.push(`- Job ID: ${jobId}`)
   lines.push(`- Device under test: ${deviceUnderTest}`)
+  if (input.diagnosticLogs?.length) lines.push('- Full log: `diagnostics.log`')
   if (profileName) lines.push(`- Profile: ${profileName}`)
   lines.push('')
 
@@ -281,6 +283,13 @@ export function buildZipBytes(input: BundleInput): Uint8Array {
     'results.json': strToU8(resultsJson),
     'profile.json': strToU8(profileJson),
     'report.md': strToU8(reportMd),
+    ...(input.diagnosticLogs?.length
+      ? {
+          'diagnostics.log': strToU8(
+            formatLogsForDownload(input.diagnosticLogs),
+          ),
+        }
+      : {}),
   })
 }
 
