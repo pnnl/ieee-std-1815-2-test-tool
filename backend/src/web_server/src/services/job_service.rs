@@ -1447,6 +1447,7 @@ fn emit_scenario_event(
     );
 }
 
+/// Append an event to the job's retained run history and broadcast it to live subscribers.
 pub(crate) fn emit_run_event(
     history: &StdRwLock<Vec<JobEvent>>,
     tx: &broadcast::Sender<JobEvent>,

@@ -12,6 +12,7 @@
  *     results.json
  *     profile.json
  *     report.md
+ *     diagnostics.log (included when diagnostic logs are present)
  */
 
 import { zipSync, strToU8 } from 'fflate'

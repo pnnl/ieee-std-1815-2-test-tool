@@ -1,22 +1,16 @@
 import { useState, useRef, useEffect } from 'react'
 import { Group, Panel, Separator } from 'react-resizable-panels'
 import {
-  ConformanceTestResult,
   LogSource,
   TestRunnerEvent,
   ProcessName,
   ProcessStatus,
   ProcessStatusMap,
   LogEntry,
-  TestRunnerScenarioStatusMessage,
   isStatusMessage,
 } from './types'
-import {
-  formatLogAnnotation,
-  formatScenarioOutcome,
-  formatUnexpectedResult,
-  summarizeLogs,
-} from './runLog'
+import { formatLogAnnotation, summarizeLogs } from './runLog'
+import { type RunFinishStatus, useRunSession } from './useRunSession'
 import { dispatchTestRunnerEvent } from './eventDispatch'
 import { formatLogsForDownload, getSourceLabel } from './downloadLogs'
 import { triggerBundleDownload } from './exportBundle'
@@ -72,12 +66,8 @@ function TestRunnerTab({
   const [logs, setLogs] = useState<LogEntry[]>([])
   const [logStart, setLogStart] = useState(0)
   const [showDiagnostics, setShowDiagnostics] = useState(false)
-  const [activeScenario, setActiveScenario] = useState<Scenario | null>(null)
-  const warningScope = useRef(0)
-  const activeScenarioRef = useRef<Scenario | null>(null)
-  const scenarioTerminals = useRef(new Set<string>())
-  const runScenarios = useRef<Scenario[]>([])
-  const resultsRef = useRef<Record<string, ConformanceTestResult>>({})
+  const runSession = useRunSession()
+  const { activeScenario, testResults } = runSession
   const [logFilter, setLogFilter] = useState('')
   const [selectedSources, setSelectedSources] = useState<Set<LogSource>>(
     new Set(),
@@ -87,9 +77,6 @@ function TestRunnerTab({
   const eventSourceRef = useRef<EventSource | null>(null)
   const logContainerRef = useRef<HTMLDivElement | null>(null)
   const logIdCounterRef = useRef(0)
-  const [testResults, setTestResults] = useState<
-    Record<string, ConformanceTestResult>
-  >({})
   const [scenarios, setScenarios] = useState<Scenario[]>([])
   const [enabledScenarios, setEnabledScenarios] = useState<
     Record<string, boolean>
@@ -192,14 +179,8 @@ function TestRunnerTab({
     setLogStart(0)
     setJobId(null)
     logIdCounterRef.current = 0
-    setTestResults({})
-    resultsRef.current = {}
-    setActiveScenario(null)
-    activeScenarioRef.current = null
-    warningScope.current = 0
-    scenarioTerminals.current.clear()
-    runScenarios.current = scenarios.filter(
-      ({ id }) => enabledScenarios[id] === true,
+    runSession.resetSession(
+      scenarios.filter(({ id }) => enabledScenarios[id] === true),
     )
     setProcessStatus('test_runner', 'starting')
 
@@ -311,20 +292,14 @@ function TestRunnerTab({
   const handleEvent = (eventData: TestRunnerEvent) => {
     dispatchTestRunnerEvent(eventData, {
       addLog,
-      recordScenarioStatus,
+      recordScenarioStatus: (event) => {
+        const message = runSession.recordScenarioStatus(event)
+        if (message) addLog('test_runner', message)
+      },
       setProcessStatus,
       recordConformanceResult: (result) => {
-        const resultKey = `${result.scenario_id}:${result.test}`
-        const previous = resultsRef.current[resultKey]
-        resultsRef.current = { ...resultsRef.current, [resultKey]: result }
-        setTestResults(resultsRef.current)
-        const scenario = runScenarios.current.find(
-          ({ id }) => id === result.scenario_id,
-        )
-        if (scenario && previous?.passed !== result.passed) {
-          const message = formatUnexpectedResult(scenario, result)
-          if (message) addLog('test_runner', message)
-        }
+        const message = runSession.recordConformanceResult(result)
+        if (message) addLog('test_runner', message)
       },
       warnUnknown: (data) => {
         console.warn('Unknown event type or malformed message:', data)
@@ -335,95 +310,22 @@ function TestRunnerTab({
   function addLog(source: LogSource, message: string, diagnostic?: boolean) {
     const timestamp = new Date().toLocaleTimeString()
     const id = `${Date.now()}-${logIdCounterRef.current++}`
+    const warningScope = runSession.getWarningScope()
     const entry = {
       id,
       timestamp,
       source,
       message,
-      ...(warningScope.current ? { warningScope: warningScope.current } : {}),
+      ...(warningScope ? { warningScope } : {}),
       ...(diagnostic ? { diagnostic } : {}),
     }
     setLogs((prev) => [...prev, entry])
   }
 
-  function endScenario(scenario: Scenario, outcome: string, reason?: string) {
-    if (scenarioTerminals.current.has(scenario.id)) return
-    scenarioTerminals.current.add(scenario.id)
-    if (activeScenarioRef.current?.id === scenario.id) {
-      activeScenarioRef.current = null
-      warningScope.current++
-      setActiveScenario(null)
+  function finishRun(status: RunFinishStatus) {
+    for (const message of runSession.finishRun(status)) {
+      addLog('test_runner', message)
     }
-    addLog(
-      'test_runner',
-      formatScenarioOutcome(scenario, resultsRef.current, outcome, reason),
-    )
-  }
-
-  function recordScenarioStatus(event: TestRunnerScenarioStatusMessage) {
-    const scenario = runScenarios.current.find(
-      ({ id }) => id === event.scenario_id,
-    )
-    if (!scenario) {
-      if (event.status !== 'all_complete') {
-        addLog(
-          'test_runner',
-          `${event.scenario_name ? `[${event.scenario_name}] ` : ''}${event.status}${event.message ? `: ${event.message}` : ''}`,
-        )
-      }
-      return
-    }
-    switch (event.status) {
-      case 'starting':
-        warningScope.current++
-        activeScenarioRef.current = scenario
-        setActiveScenario(scenario)
-        addLog(
-          'test_runner',
-          `[${scenario.name}] Starting — ${scenario.description}`,
-        )
-        break
-      case 'complete':
-        endScenario(scenario, 'Finished')
-        break
-      case 'timeout':
-        endScenario(scenario, 'Timed out', event.message)
-        break
-      case 'error':
-        endScenario(scenario, 'Did not run (setup failed)', event.message)
-        break
-      default:
-        addLog(
-          'test_runner',
-          `[${scenario.name}] ${event.status}${event.message ? `: ${event.message}` : ''}`,
-        )
-    }
-  }
-
-  function finishRun(status: 'finished' | 'error' | 'stopped' | 'interrupted') {
-    const active = activeScenarioRef.current
-    if (active)
-      endScenario(active, status === 'stopped' ? 'Stopped' : 'Interrupted')
-    for (const scenario of runScenarios.current) {
-      if (!scenarioTerminals.current.has(scenario.id)) {
-        endScenario(
-          scenario,
-          status === 'error'
-            ? 'Did not run (run setup failed)'
-            : status === 'stopped'
-              ? 'Did not run (run stopped)'
-              : 'No scenario outcome received',
-        )
-      }
-    }
-    const summary = {
-      finished: 'Test run ended.',
-      error: 'Test run could not start. See the setup messages above.',
-      stopped: 'Test runner stopped.',
-      interrupted:
-        'Run outcome unknown: connection to the test runner was lost.',
-    }
-    addLog('test_runner', summary[status])
   }
 
   const handleStop = async () => {
@@ -501,7 +403,7 @@ function TestRunnerTab({
     if (!canDownload) return
     try {
       triggerBundleDownload({
-        scenarios: runScenarios.current,
+        scenarios: runSession.getRunScenarios(),
         results: testResults,
         logs: summarizeLogs(logs),
         diagnosticLogs: logs,

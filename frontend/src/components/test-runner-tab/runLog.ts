@@ -7,6 +7,10 @@ import { deriveOutcome } from './testOutcome'
 const tracingLine =
   /^(?:\[(?:stderr|stdout)\] )?(?:\S+T\S+\s+)?(INFO|DEBUG|TRACE|WARN|ERROR)\s+(?:\S+\s+ThreadId\(\d+\)\s+)?(.*)$/
 
+/**
+ * Collapse verbose station tracing and duplicate warnings into a concise
+ * run-summary log while preserving warning severity and example counts.
+ */
 export function summarizeLogs(logs: LogEntry[]): LogEntry[] {
   const summary: LogEntry[] = []
   const warnings = new Map<string, { row: number; indexes?: Set<string> }>()
@@ -68,6 +72,7 @@ export function summarizeLogs(logs: LogEntry[]): LogEntry[] {
   return summary
 }
 
+/** Format repeat or distinct-index annotations appended to collapsed warnings. */
 export function formatLogAnnotation({
   repeatCount,
   warningExamples,
@@ -80,6 +85,7 @@ export function formatLogAnnotation({
     return `${repeatCount} more ${repeatCount === 1 ? 'repeat' : 'repeats'}`
 }
 
+/** Format the terminal summary line for a single scenario using received results. */
 export function formatScenarioOutcome(
   scenario: Scenario,
   results: Record<string, ConformanceTestResult>,
@@ -98,6 +104,7 @@ export function formatScenarioOutcome(
   return `[${scenario.name}] ${outcome} — ${passed} matched expectations, ${failed} differed${missing}.${reason ? ` ${reason}` : ''}`
 }
 
+/** Return a log line when a conformance result differs from its expected outcome. */
 export function formatUnexpectedResult(
   scenario: Scenario,
   result: ConformanceTestResult,
