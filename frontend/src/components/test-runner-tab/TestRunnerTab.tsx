@@ -2,12 +2,13 @@ import { useState, useRef, useEffect } from 'react'
 import { Group, Panel, Separator } from 'react-resizable-panels'
 import {
   LogSource,
+  LogMetadata,
   TestRunnerEvent,
   ProcessName,
   ProcessStatus,
   ProcessStatusMap,
   LogEntry,
-  isStatusMessage,
+  parseTestRunnerEvent,
 } from './types'
 import { formatLogAnnotation, summarizeLogs } from './runLog'
 import { type RunFinishStatus, useRunSession } from './useRunSession'
@@ -234,12 +235,16 @@ function TestRunnerTab({
 
       eventSource.onmessage = (event) => {
         try {
-          const eventData: TestRunnerEvent = JSON.parse(event.data)
+          const raw: unknown = JSON.parse(event.data)
+          const eventData = parseTestRunnerEvent(raw)
+          if (!eventData) {
+            console.warn('Unknown event type or malformed message:', raw)
+            return
+          }
           handleEvent(eventData)
 
           if (
             eventData.event_type === 'status_update' &&
-            isStatusMessage(eventData.message) &&
             eventData.message.process === 'test_runner'
           ) {
             const { status } = eventData.message
@@ -301,13 +306,10 @@ function TestRunnerTab({
         const message = runSession.recordConformanceResult(result)
         if (message) addLog('test_runner', message)
       },
-      warnUnknown: (data) => {
-        console.warn('Unknown event type or malformed message:', data)
-      },
     })
   }
 
-  function addLog(source: LogSource, message: string, diagnostic?: boolean) {
+  function addLog(source: LogSource, message: string, metadata?: LogMetadata) {
     const timestamp = new Date().toLocaleTimeString()
     const id = `${Date.now()}-${logIdCounterRef.current++}`
     const warningScope = runSession.getWarningScope()
@@ -317,7 +319,12 @@ function TestRunnerTab({
       source,
       message,
       ...(warningScope ? { warningScope } : {}),
-      ...(diagnostic ? { diagnostic } : {}),
+      ...(metadata?.diagnostic ? { diagnostic: true } : {}),
+      ...(metadata?.level ? { level: metadata.level } : {}),
+      ...(metadata?.summaryMessage !== undefined
+        ? { summaryMessage: metadata.summaryMessage }
+        : {}),
+      ...(metadata?.collapse ? { collapse: metadata.collapse } : {}),
     }
     setLogs((prev) => [...prev, entry])
   }
@@ -487,8 +494,9 @@ function TestRunnerTab({
     <ListVideo size={24} aria-hidden="true" />
   )
 
-  const getLogMessageColor = ({ message, severity }: LogEntry) => {
-    if (severity === 'warning') return '#ffc852'
+  const getLogMessageColor = ({ message, level }: LogEntry) => {
+    if (level === 'WARN') return '#ffc852'
+    if (level === 'ERROR') return '#fc7173'
 
     // The runner's marker accounts for expected failures; honor it before
     // checking status words or diagnostic text in the message.

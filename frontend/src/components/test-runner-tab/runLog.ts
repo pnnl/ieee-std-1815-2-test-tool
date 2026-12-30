@@ -2,69 +2,72 @@ import type { Scenario } from './scenarios'
 import type { ConformanceTestResult, LogEntry } from './types'
 import { deriveOutcome } from './testOutcome'
 
-// Rust tracing prefixes include a timestamp, thread and (for DNP3) a span.
-// Ignore tracing metadata when identifying warning messages.
-const tracingLine =
-  /^(?:\[(?:stderr|stdout)\] )?(?:\S+T\S+\s+)?(INFO|DEBUG|TRACE|WARN|ERROR)\s+(?:\S+\s+ThreadId\(\d+\)\s+)?(.*)$/
+const MAX_EXAMPLE_INDEXES = 3
 
 /**
- * Collapse verbose station tracing and duplicate warnings into a concise
- * run-summary log while preserving warning severity and example counts.
+ * Collapse verbose station tracing and duplicate warnings/errors into a concise
+ * run-summary log while preserving severity and example counts.
  */
 export function summarizeLogs(logs: LogEntry[]): LogEntry[] {
   const summary: LogEntry[] = []
-  const warnings = new Map<string, { row: number; indexes?: Set<string> }>()
+  const grouped = new Map<string, { row: number; indexes?: Set<string> }>()
   for (const log of logs) {
     if (log.diagnostic) continue
     const station =
       log.source === 'control_station' || log.source === 'outstation'
-    const tracing = station ? tracingLine.exec(log.message) : null
-    if (tracing && ['INFO', 'DEBUG', 'TRACE'].includes(tracing[1])) continue
-    if (tracing?.[1] === 'WARN') {
-      const message = tracing[2].replace(/^(?:\S+\{.*?\}:)+\s*/, '')
-      const unknownPoint =
-        /^Profile conformance: unknown (analog input|analog output|binary input|binary output) index (\d+)$/.exec(
-          message,
-        )
+    if (
+      station &&
+      log.level &&
+      (log.level === 'INFO' || log.level === 'DEBUG' || log.level === 'TRACE')
+    ) {
+      continue
+    }
+    if (station && (log.level === 'WARN' || log.level === 'ERROR')) {
+      const message = log.summaryMessage || log.message
+      const collapse = log.collapse
       const key = JSON.stringify([
         log.warningScope,
         log.source,
-        unknownPoint ? ['unknownPoint', unknownPoint[1]] : message,
+        log.level,
+        collapse ? ['collapse', collapse.key] : message,
       ])
-      const warning = warnings.get(key)
-      if (warning) {
-        const first = summary[warning.row]
-        if (unknownPoint && warning.indexes) {
-          warning.indexes.add(unknownPoint[2])
-          if (warning.indexes.size > 1) {
+      const existing = grouped.get(key)
+      if (existing) {
+        const first = summary[existing.row]
+        if (collapse && existing.indexes) {
+          existing.indexes.add(collapse.example)
+          if (existing.indexes.size > 1) {
             const indexes = first.warningExamples
               ? [...first.warningExamples.indexes]
-              : [...warning.indexes]
-            if (indexes.length < 3 && !indexes.includes(unknownPoint[2]))
-              indexes.push(unknownPoint[2])
-            summary[warning.row] = {
+              : [...existing.indexes]
+            if (
+              indexes.length < MAX_EXAMPLE_INDEXES &&
+              !indexes.includes(collapse.example)
+            )
+              indexes.push(collapse.example)
+            summary[existing.row] = {
               ...first,
-              message: `Profile conformance: unknown ${unknownPoint[1]} indexes`,
+              message: collapse.message,
               repeatCount: undefined,
               warningExamples: {
                 indexes,
-                more: warning.indexes.size - indexes.length,
+                more: existing.indexes.size - indexes.length,
               },
             }
             continue
           }
         }
-        summary[warning.row] = {
+        summary[existing.row] = {
           ...first,
           repeatCount: (first.repeatCount ?? 0) + 1,
         }
         continue
       }
-      warnings.set(key, {
+      grouped.set(key, {
         row: summary.length,
-        indexes: unknownPoint ? new Set([unknownPoint[2]]) : undefined,
+        indexes: collapse ? new Set([collapse.example]) : undefined,
       })
-      summary.push({ ...log, message, severity: 'warning' })
+      summary.push({ ...log, message })
       continue
     }
     summary.push(log)

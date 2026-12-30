@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use common::collapsible_log::CollapsibleLog;
 use common::profile::PointIndex;
 use common::profile::values::{EngineeringF64, TransmissionI32};
 use dnp3::app::measurement::*;
@@ -115,10 +116,15 @@ impl RefReadHandler {
                     record.uid = Some(bi.iec_61850_uid.clone());
                     record.purpose = Some(bi.purpose.clone());
                 } else {
-                    tracing::warn!(
+                    CollapsibleLog::new(
+                        "unknown_point:binary_input",
+                        "Profile conformance: unknown binary input indexes",
+                        record.index.to_string(),
+                    )
+                    .warn(format_args!(
                         "Profile conformance: unknown binary input index {}",
                         record.index
-                    );
+                    ));
                 }
             }
             DataPointType::BinaryOutput => {
@@ -127,10 +133,15 @@ impl RefReadHandler {
                     record.uid = Some(bo.iec_61850_uid.clone());
                     record.purpose = Some(bo.purpose.clone());
                 } else {
-                    tracing::warn!(
+                    CollapsibleLog::new(
+                        "unknown_point:binary_output",
+                        "Profile conformance: unknown binary output indexes",
+                        record.index.to_string(),
+                    )
+                    .warn(format_args!(
                         "Profile conformance: unknown binary output index {}",
                         record.index
-                    );
+                    ));
                 }
             }
             DataPointType::AnalogInput => {
@@ -160,10 +171,15 @@ impl RefReadHandler {
                         );
                     }
                 } else {
-                    tracing::warn!(
+                    CollapsibleLog::new(
+                        "unknown_point:analog_input",
+                        "Profile conformance: unknown analog input indexes",
+                        record.index.to_string(),
+                    )
+                    .warn(format_args!(
                         "Profile conformance: unknown analog input index {}",
                         record.index
-                    );
+                    ));
                 }
             }
             DataPointType::AnalogOutput => {
@@ -193,10 +209,15 @@ impl RefReadHandler {
                         );
                     }
                 } else {
-                    tracing::warn!(
+                    CollapsibleLog::new(
+                        "unknown_point:analog_output",
+                        "Profile conformance: unknown analog output indexes",
+                        record.index.to_string(),
+                    )
+                    .warn(format_args!(
                         "Profile conformance: unknown analog output index {}",
                         record.index
-                    );
+                    ));
                 }
             }
         }

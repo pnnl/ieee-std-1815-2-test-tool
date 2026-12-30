@@ -82,6 +82,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::fmt::layer()
+                .json()
                 .with_writer(std::io::stderr)
                 .with_target(false)
                 .with_filter(tracing_subscriber::filter::LevelFilter::from_level(

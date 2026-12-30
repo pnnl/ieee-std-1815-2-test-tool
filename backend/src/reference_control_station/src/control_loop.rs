@@ -14,6 +14,7 @@
 //! scenario orchestrator to trigger an immediate cycle after a `new_scenario`
 //! command instead of waiting for the next periodic tick.
 
+use common::collapsible_log::CollapsibleLog;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -479,7 +480,14 @@ async fn write_ao(
             tracing::debug!("Control loop: wrote AO{ao_index} = {value} to the outstation");
         }
         Err(err) => {
-            tracing::error!("Control loop: AO{ao_index} write of value {value} failed: {err}");
+            CollapsibleLog {
+                key: format!("ao_write_failed:{err}"),
+                message: format!("Control loop: AO writes failed: {err}"),
+                example: format!("AO{ao_index}"),
+            }
+            .error(format_args!(
+                "Control loop: AO{ao_index} write of value {value} failed: {err}"
+            ));
         }
     }
 }
@@ -504,7 +512,14 @@ async fn write_bo(state: &ControlStationState, association: &AssociationHandle, 
             tracing::debug!("Control loop: sent LATCH_ON to BO{bo_index}");
         }
         Err(err) => {
-            tracing::warn!("Control loop: BO{bo_index} LATCH_ON failed: {err}");
+            CollapsibleLog {
+                key: format!("bo_latch_failed:{err}"),
+                message: format!("Control loop: BO LATCH_ON failed: {err}"),
+                example: format!("BO{bo_index}"),
+            }
+            .warn(format_args!(
+                "Control loop: BO{bo_index} LATCH_ON failed: {err}"
+            ));
         }
     }
 }

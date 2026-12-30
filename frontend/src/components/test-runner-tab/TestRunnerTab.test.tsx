@@ -62,13 +62,17 @@ class MockEventSource {
     if (this.onopen) this.onopen(new Event('open'))
   }
 
-  simulateMessage(source: LogSource, message: string) {
+  simulateMessage(
+    source: LogSource,
+    message: string,
+    extra: Record<string, unknown> = {},
+  ) {
     if (this.onmessage) {
       this.onmessage({
         data: JSON.stringify({
           source,
           event_type: 'log',
-          message: { event_type: 'log', message },
+          message: { event_type: 'log', message, ...extra },
         }),
       })
     }
@@ -318,6 +322,7 @@ describe('handleDownload / handleCopyLogs empty-guard', () => {
 interface LogSpec {
   source: LogSource
   message: string
+  extra?: Record<string, unknown>
 }
 
 // Preferences variant with one enabled scenario, so handleStart passes the
@@ -372,7 +377,7 @@ async function renderWithLogs(entries: LogSpec[]): Promise<MockEventSource> {
   // Inject the caller-supplied log entries as SSE messages.
   for (const entry of entries) {
     await act(async () => {
-      es.simulateMessage(entry.source, entry.message)
+      es.simulateMessage(entry.source, entry.message, entry.extra)
     })
   }
 
@@ -433,11 +438,12 @@ describe('scenario narrative', () => {
 
   it('summarizes repeated warnings and keeps the original lines available', async () => {
     const first =
-      '[stderr] 2026-12-11T22:49:19Z WARN tokio-rt-worker ThreadId(04) dnp3{endpoint="local"}:task{type=Read}: Selector outside profile'
+      '[stderr] 2026-12-11T22:49:19Z WARN tokio-rt-worker ThreadId(04) Selector outside profile'
     const second = first.replace('19Z', '20Z').replace('(04)', '(11)')
+    const extra = { level: 'WARN', summary_message: 'Selector outside profile' }
     const stream = await renderWithLogs([
-      { source: 'control_station', message: first },
-      { source: 'control_station', message: second },
+      { source: 'control_station', message: first, extra },
+      { source: 'control_station', message: second, extra },
     ])
     act(() =>
       stream.onmessage?.({
@@ -487,8 +493,21 @@ describe('scenario narrative', () => {
     ])
     const prefix =
       '[stderr] 2026-12-11T22:49:19Z WARN main ThreadId(01) Profile conformance: unknown analog input index '
+    const aiExtra = (index: number) => ({
+      level: 'WARN',
+      summary_message: `Profile conformance: unknown analog input index ${index}`,
+      collapse: {
+        key: 'unknown_point:analog_input',
+        message: 'Profile conformance: unknown analog input indexes',
+        example: String(index),
+      },
+    })
     const stream = await renderWithLogs([
-      { source: 'control_station', message: prefix + '122' },
+      {
+        source: 'control_station',
+        message: prefix + '122',
+        extra: aiExtra(122),
+      },
     ])
     act(() => {
       stream.onmessage?.({
@@ -503,10 +522,24 @@ describe('scenario narrative', () => {
         }),
       })
       for (const index of [122, 123, 122, 124, 125, 126])
-        stream.simulateMessage('control_station', prefix + index)
+        stream.simulateMessage(
+          'control_station',
+          prefix + index,
+          aiExtra(index),
+        )
       stream.simulateMessage(
         'control_station',
         prefix.replace('analog input', 'analog output') + '122',
+        {
+          level: 'WARN',
+          summary_message:
+            'Profile conformance: unknown analog output index 122',
+          collapse: {
+            key: 'unknown_point:analog_output',
+            message: 'Profile conformance: unknown analog output indexes',
+            example: '122',
+          },
+        },
       )
     })
     expect(
@@ -568,7 +601,11 @@ describe('scenario narrative', () => {
     const diagnostic =
       '[stderr] 2026-12-11T22:49:19Z INFO main ThreadId(01) Loading DER profile'
     const stream = await renderWithLogs([
-      { source: 'control_station', message: diagnostic },
+      {
+        source: 'control_station',
+        message: diagnostic,
+        extra: { level: 'INFO', summary_message: 'Loading DER profile' },
+      },
     ])
     act(() => {
       const status = (status: string) =>
