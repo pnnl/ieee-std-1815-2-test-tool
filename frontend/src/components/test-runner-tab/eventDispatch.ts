@@ -1,20 +1,18 @@
-import {
-  type ConformanceTestResult,
-  type LogSource,
-  type ProcessName,
-  type ProcessStatus,
-  type TestRunnerEvent,
-  type TestRunnerScenarioStatusMessage,
-  isConformanceTestResult,
-  isScenarioStatusMessage,
-  isStatusMessage,
+import type {
+  ConformanceTestResult,
+  LogMetadata,
+  LogSource,
+  ProcessName,
+  ProcessStatus,
+  TestRunnerEvent,
+  TestRunnerScenarioStatusMessage,
 } from './types'
 
 export interface EventDispatchCallbacks {
-  addLog: (source: LogSource, message: string) => void
+  addLog: (source: LogSource, message: string, metadata?: LogMetadata) => void
+  recordScenarioStatus?: (message: TestRunnerScenarioStatusMessage) => void
   setProcessStatus: (process: ProcessName, status: ProcessStatus) => void
   recordConformanceResult: (result: ConformanceTestResult) => void
-  warnUnknown: (eventData: TestRunnerEvent) => void
 }
 
 /**
@@ -41,45 +39,41 @@ function formatScenarioStatusLog(
   return `${prefix}${body}`
 }
 
-/**
- * Pure dispatcher for SSE events arriving on the test runner stream. The
- * component supplies callbacks that map effects onto React state setters.
- * Extracted from `TestRunnerTab.handleEvent` so the branch logic and type
- * guards are testable without rendering the component.
- */
+/** Route a validated SSE event to the appropriate state callback. */
 export function dispatchTestRunnerEvent(
   eventData: TestRunnerEvent,
   callbacks: EventDispatchCallbacks,
 ): void {
-  const { source, event_type, message } = eventData
-
-  if (
-    event_type === 'log' &&
-    message &&
-    'message' in message &&
-    typeof message.message === 'string'
-  ) {
-    callbacks.addLog(source, message.message)
-    return
+  switch (eventData.event_type) {
+    case 'log':
+      if (eventData.message.metadata) {
+        callbacks.addLog(
+          eventData.source,
+          eventData.message.message,
+          eventData.message.metadata,
+        )
+      } else {
+        callbacks.addLog(eventData.source, eventData.message.message)
+      }
+      return
+    case 'status_update':
+      callbacks.setProcessStatus(
+        eventData.message.process,
+        eventData.message.status,
+      )
+      return
+    case 'conformance_test_result':
+      callbacks.recordConformanceResult(eventData.message)
+      return
+    case 'scenario_status':
+      if (callbacks.recordScenarioStatus) {
+        callbacks.recordScenarioStatus(eventData.message)
+      } else {
+        callbacks.addLog(
+          'test_runner',
+          formatScenarioStatusLog(eventData.message),
+        )
+      }
+      return
   }
-
-  if (event_type === 'status_update' && isStatusMessage(message)) {
-    callbacks.setProcessStatus(message.process, message.status)
-    return
-  }
-
-  if (
-    event_type === 'conformance_test_result' &&
-    isConformanceTestResult(message)
-  ) {
-    callbacks.recordConformanceResult(message)
-    return
-  }
-
-  if (event_type === 'scenario_status' && isScenarioStatusMessage(message)) {
-    callbacks.addLog('test_runner', formatScenarioStatusLog(message))
-    return
-  }
-
-  callbacks.warnUnknown(eventData)
 }

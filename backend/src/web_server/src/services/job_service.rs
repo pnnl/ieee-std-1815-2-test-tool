@@ -37,6 +37,8 @@ const LOG_BUFFER_CAPACITY: usize = 500;
 /// Timeout for waiting for all conformance results per scenario (seconds).
 const SCENARIO_TIMEOUT_SECS: u64 = 300;
 
+pub(crate) type RunHistory = Arc<StdRwLock<Vec<JobEvent>>>;
+
 /// Internal state for a running job.
 struct JobState {
     status: JobStatus,
@@ -69,6 +71,8 @@ struct JobState {
     /// `tokio::sync::broadcast` does not retain history so those would
     /// otherwise be lost.
     log_buffer: Arc<StdRwLock<VecDeque<JobEvent>>>,
+    /// Scenario lifecycle and result events are retained independently of diagnostic traffic.
+    run_history: RunHistory,
 }
 
 pub struct JobService {
@@ -267,6 +271,7 @@ impl JobService {
             profile_path,
             current_statuses: current_statuses.clone(),
             log_buffer: log_buffer.clone(),
+            run_history: Arc::default(),
         };
 
         let response = CreateJobResponse {
@@ -390,21 +395,8 @@ impl JobService {
 
     /// Subscribe to the event broadcast channel for SSE streaming.
     ///
-    /// Returns a tuple `(replay, receiver)` where `replay` is the catch-up
-    /// snapshot delivered before the live stream starts. The replay contains:
-    ///   1. The latest `status_update` event for each known process (so pills
-    ///      reflect current state immediately on connect).
-    ///   2. The bounded ring of recent `log` events in chronological order
-    ///      (so the outstation/control_station panes show activity that
-    ///      happened before the EventSource attached).
-    ///
-    /// Status events are emitted before log events; this is fine because the
-    /// frontend renders each pane independently and status pills are state,
-    /// not a position in a stream.
-    ///
-    /// `tokio::sync::broadcast` does not retain history, so without this
-    /// replay a subscriber attaching mid-flight would miss the first
-    /// 1-2 seconds of activity entirely (the bug this fix targets).
+    /// Replay retained scenario and result events and recent logs in time order, then
+    /// the latest process states, before switching to the live stream.
     pub async fn subscribe_events(
         &self,
         job_id: &str,
@@ -428,15 +420,20 @@ impl JobService {
                 .collect()
         };
 
-        // Snapshot the bounded log ring (oldest first).
-        let log_replay: Vec<JobEvent> = {
-            let buf = state.log_buffer.read().expect("log_buffer lock poisoned");
-            buf.iter().cloned().collect()
-        };
-
-        let mut replay = Vec::with_capacity(status_replay.len().saturating_add(log_replay.len()));
+        // Subscribe and snapshot scenario history under the same lock used
+        // when recording and broadcasting scenario and result events (no gap or duplicate).
+        let history = state.run_history.read().expect("run history lock poisoned");
+        let mut replay: Vec<_> = state
+            .log_buffer
+            .read()
+            .expect("log_buffer lock poisoned")
+            .iter()
+            .cloned()
+            .collect();
+        let rx = state.event_tx.subscribe();
+        replay.extend(history.iter().cloned());
+        replay.sort_by(|a, b| a.timestamp.total_cmp(&b.timestamp));
         replay.extend(status_replay);
-        replay.extend(log_replay);
 
         info!(
             job_id = %job_id,
@@ -444,7 +441,7 @@ impl JobService {
             replay_events = replay.len(),
             "subscribe_events: subscribing to broadcast channel"
         );
-        Ok((replay, state.event_tx.subscribe()))
+        Ok((replay, rx))
     }
 
     /// Get current status for a job.
@@ -489,15 +486,13 @@ async fn run_job_background(
     compile_runner: Arc<dyn CompileRunner>,
 ) {
     info!(job_id = %job_id, "run_job_background: starting process management");
-    let profile_path = jobs
-        .lock()
-        .await
-        .get(&job_id)
-        .map(|state| state.profile_path.clone())
-        .unwrap_or_else(|| {
-            error!(job_id = %job_id, "run_job_background: profile_path not found in job state");
-            String::new()
-        });
+    let (profile_path, run_history) = {
+        let jobs = jobs.lock().await;
+        let Some(state) = jobs.get(&job_id) else {
+            return;
+        };
+        (state.profile_path.clone(), state.run_history.clone())
+    };
 
     emit_status_update(
         &current_statuses,
@@ -670,7 +665,7 @@ async fn run_job_background(
         };
         if !compile_ok {
             emit_status_update(&current_statuses, &event_tx, &job_id, "outstation", "error");
-            update_job_status(&jobs, &job_id, JobStatus::Failed).await;
+            fail_job_setup(&jobs, &current_statuses, &event_tx, &job_id).await;
             return;
         }
 
@@ -692,6 +687,7 @@ async fn run_job_background(
             cancel_token.clone(),
             forward_outstation_logs,
             expected_outcomes.clone(),
+            run_history.clone(),
         ) {
             Ok((child, stdout_h, stderr_h)) => {
                 emit_status_update(
@@ -712,7 +708,7 @@ async fn run_job_background(
                     &job_id,
                     serde_json::json!({"message": format!("Failed to spawn outstation: {e}")}),
                 ));
-                update_job_status(&jobs, &job_id, JobStatus::Failed).await;
+                fail_job_setup(&jobs, &current_statuses, &event_tx, &job_id).await;
                 return;
             }
         }
@@ -737,7 +733,7 @@ async fn run_job_background(
             if let Some(mut child) = outstation_child.take() {
                 process_manager::terminate_child(&mut child, Duration::from_secs(5)).await;
             }
-            update_job_status(&jobs, &job_id, JobStatus::Failed).await;
+            fail_job_setup(&jobs, &current_statuses, &event_tx, &job_id).await;
             return;
         }
 
@@ -769,7 +765,7 @@ async fn run_job_background(
                     if let Some(mut child) = outstation_child.take() {
                         process_manager::terminate_child(&mut child, Duration::from_secs(5)).await;
                     }
-                    update_job_status(&jobs, &job_id, JobStatus::Failed).await;
+                    fail_job_setup(&jobs, &current_statuses, &event_tx, &job_id).await;
                     return;
                 }
                 process_manager::PortWaitResult::Timeout => {
@@ -785,7 +781,7 @@ async fn run_job_background(
                     if let Some(mut child) = outstation_child.take() {
                         process_manager::terminate_child(&mut child, Duration::from_secs(5)).await;
                     }
-                    update_job_status(&jobs, &job_id, JobStatus::Failed).await;
+                    fail_job_setup(&jobs, &current_statuses, &event_tx, &job_id).await;
                     return;
                 }
             }
@@ -808,6 +804,7 @@ async fn run_job_background(
             cancel_token.clone(),
             forward_cs_logs,
             expected_outcomes,
+            run_history.clone(),
         ) {
             Ok((mut child, stdout_h, stderr_h)) => {
                 emit_status_update(
@@ -836,7 +833,7 @@ async fn run_job_background(
                 if let Some(mut child) = outstation_child.take() {
                     process_manager::terminate_child(&mut child, Duration::from_secs(5)).await;
                 }
-                update_job_status(&jobs, &job_id, JobStatus::Failed).await;
+                fail_job_setup(&jobs, &current_statuses, &event_tx, &job_id).await;
                 return;
             }
         }
@@ -873,6 +870,7 @@ async fn run_job_background(
                 jobs.clone(),
                 scenarios.clone(),
                 current_statuses.clone(),
+                run_history,
                 full_profile.clone(),
             );
             io_join_handles.push(orchestrator_handle);
@@ -888,15 +886,17 @@ async fn run_job_background(
     }
 }
 
-/// Update a job's status in the shared state map.
-async fn update_job_status(
+/// Record setup failure and notify the browser that the run cannot start.
+async fn fail_job_setup(
     jobs: &Arc<Mutex<HashMap<String, JobState>>>,
+    current_statuses: &Arc<StdRwLock<HashMap<String, String>>>,
+    event_tx: &broadcast::Sender<JobEvent>,
     job_id: &str,
-    status: JobStatus,
 ) {
     let mut job_lock = jobs.lock().await;
     if let Some(state) = job_lock.get_mut(job_id) {
-        state.status = status;
+        state.status = JobStatus::Failed;
+        emit_status_update(current_statuses, event_tx, job_id, "test_runner", "error");
     }
 }
 
@@ -985,7 +985,7 @@ async fn fail_missing_station_bin(
         serde_json::json!({"message": msg}),
     ));
     emit_status_update(current_statuses, event_tx, job_id, station_label, "error");
-    update_job_status(jobs, job_id, JobStatus::Failed).await;
+    fail_job_setup(jobs, current_statuses, event_tx, job_id).await;
 }
 
 /// Whether a station's compile step already finished (no build needed) or is
@@ -1151,6 +1151,7 @@ fn run_all_scenarios_new_thread(
     jobs: Arc<Mutex<HashMap<String, JobState>>>,
     scenarios: Arc<Vec<Scenario>>,
     current_statuses: Arc<StdRwLock<HashMap<String, String>>>,
+    run_history: RunHistory,
     full_profile: Option<Arc<Validated<PicsProfile>>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -1182,9 +1183,9 @@ fn run_all_scenarios_new_thread(
             );
 
             // Emit "starting scenario" event
-            let _ = event_tx.send(make_event(
-                "scenario_status",
-                "test_runner",
+            emit_scenario_event(
+                &run_history,
+                &event_tx,
                 &job_id,
                 serde_json::json!({
                     "event_type": "scenario_status",
@@ -1192,7 +1193,7 @@ fn run_all_scenarios_new_thread(
                     "scenario_id": scenario_id,
                     "scenario_name": scenario_name,
                 }),
-            ));
+            );
 
             // Apply scenario-specific profile transform.
             // Note: this round-trips through PicsProfile (JSON -> struct -> transform -> JSON).
@@ -1205,17 +1206,18 @@ fn run_all_scenarios_new_thread(
                 Ok(v) => v,
                 Err(e) => {
                     error!(job_id = %job_id, scenario_id = %scenario_id, error = %e, "orchestrator: profile transform failed, skipping scenario");
-                    let _ = event_tx.send(make_event(
-                        "scenario_status",
-                        "test_runner",
+                    emit_scenario_event(
+                        &run_history,
+                        &event_tx,
                         &job_id,
                         serde_json::json!({
+                            "event_type": "scenario_status",
                             "status": "error",
                             "scenario_id": scenario_id,
                             "scenario_name": scenario_name,
                             "message": e,
                         }),
-                    ));
+                    );
                     continue;
                 }
             };
@@ -1223,9 +1225,9 @@ fn run_all_scenarios_new_thread(
                 Ok(json) => json,
                 Err(e) => {
                     warn!(job_id = %job_id, scenario_id = %scenario_id, error = %e, "orchestrator: failed to serialize transformed profile");
-                    let _ = event_tx.send(make_event(
-                        "scenario_status",
-                        "test_runner",
+                    emit_scenario_event(
+                        &run_history,
+                        &event_tx,
                         &job_id,
                         serde_json::json!({
                             "event_type": "scenario_status",
@@ -1234,7 +1236,7 @@ fn run_all_scenarios_new_thread(
                             "scenario_name": scenario_name,
                             "message": format!("Failed to serialize profile: {e}"),
                         }),
-                    ));
+                    );
                     continue;
                 }
             };
@@ -1246,9 +1248,9 @@ fn run_all_scenarios_new_thread(
                 .await
             {
                 warn!(job_id = %job_id, scenario_id = %scenario_id, error = %e, "orchestrator: failed to send scenario command");
-                let _ = event_tx.send(make_event(
-                    "scenario_status",
-                    "test_runner",
+                emit_scenario_event(
+                    &run_history,
+                    &event_tx,
                     &job_id,
                     serde_json::json!({
                         "event_type": "scenario_status",
@@ -1257,7 +1259,7 @@ fn run_all_scenarios_new_thread(
                         "scenario_name": scenario_name,
                         "message": format!("Failed to send scenario command: {e}"),
                     }),
-                ));
+                );
                 continue;
             }
 
@@ -1377,9 +1379,9 @@ fn run_all_scenarios_new_thread(
                         unresolved_count = unresolved_test_ids.len(),
                         "orchestrator: timed out waiting for test results"
                     );
-                    let _ = event_tx.send(make_event(
-                        "scenario_status",
-                        "test_runner",
+                    emit_scenario_event(
+                        &run_history,
+                        &event_tx,
                         &job_id,
                         serde_json::json!({
                             "event_type": "scenario_status",
@@ -1388,7 +1390,7 @@ fn run_all_scenarios_new_thread(
                             "scenario_name": scenario_name,
                             "message": format!("Did not receive {} test result(s) before the timeout", unresolved_test_ids.len()),
                         }),
-                    ));
+                    );
                 }
             }
 
@@ -1398,9 +1400,9 @@ fn run_all_scenarios_new_thread(
             }
 
             // Emit "scenario complete" event
-            let _ = event_tx.send(make_event(
-                "scenario_status",
-                "test_runner",
+            emit_scenario_event(
+                &run_history,
+                &event_tx,
                 &job_id,
                 serde_json::json!({
                     "event_type": "scenario_status",
@@ -1408,27 +1410,52 @@ fn run_all_scenarios_new_thread(
                     "scenario_id": scenario_id,
                     "scenario_name": scenario_name,
                 }),
-            ));
+            );
 
             info!(job_id = %job_id, scenario_id = %scenario_id, "orchestrator: scenario complete");
         }
 
         // All scenarios done
-        let _ = event_tx.send(make_event(
-            "scenario_status",
-            "test_runner",
+        emit_scenario_event(
+            &run_history,
+            &event_tx,
             &job_id,
             serde_json::json!({
                 "event_type": "scenario_status",
                 "status": "all_complete",
                 "message": "All scenarios complete",
             }),
-        ));
+        );
 
         info!(job_id = %job_id, "orchestrator: all scenarios complete, cleaning up child processes");
 
         finish_job(job_id, jobs, event_tx, current_statuses, cancel_token).await;
     })
+}
+
+/// Retain the original event before broadcasting it to live subscribers.
+fn emit_scenario_event(
+    history: &StdRwLock<Vec<JobEvent>>,
+    tx: &broadcast::Sender<JobEvent>,
+    job_id: &str,
+    message: serde_json::Value,
+) {
+    let _ = emit_run_event(
+        history,
+        tx,
+        make_event("scenario_status", "test_runner", job_id, message),
+    );
+}
+
+/// Append an event to the job's retained run history and broadcast it to live subscribers.
+pub(crate) fn emit_run_event(
+    history: &StdRwLock<Vec<JobEvent>>,
+    tx: &broadcast::Sender<JobEvent>,
+    event: JobEvent,
+) -> Result<usize, broadcast::error::SendError<JobEvent>> {
+    let mut history = history.write().expect("run history lock poisoned");
+    history.push(event.clone());
+    tx.send(event)
 }
 
 /// Terminate any child processes still recorded for `job_id`, remove its
@@ -1960,13 +1987,24 @@ mod tests {
                     serde_json::json!({"message": format!("line {i}")}),
                 ));
             }
-            // Also send a non-log event; it must NOT be buffered.
-            let _ = state.event_tx.send(make_event(
-                "scenario_status",
-                "test_runner",
+            emit_scenario_event(
+                &state.run_history,
+                &state.event_tx,
                 &created.job_id,
-                serde_json::json!({"event_type": "scenario_status", "status": "starting"}),
-            ));
+                serde_json::json!({"status": "starting", "scenario_id": "modify_points"}),
+            );
+            emit_run_event(
+                &state.run_history,
+                &state.event_tx,
+                make_event("conformance_test_result", "control_station", &created.job_id,
+                    serde_json::json!({"scenario_id": "modify_points", "test": "MON_001", "passed": true})),
+            ).unwrap();
+            emit_scenario_event(
+                &state.run_history,
+                &state.event_tx,
+                &created.job_id,
+                serde_json::json!({"status": "complete", "scenario_id": "modify_points"}),
+            );
         }
 
         // Yield so the parasitic task can drain the channel into the ring.
@@ -1985,12 +2023,20 @@ mod tests {
             assert_eq!(msg, format!("line {i}"));
         }
 
-        // No scenario_status events should appear in replay (they are not
-        // buffered and there is no live snapshot for them).
-        assert!(
-            !replay.iter().any(|e| e.event_type == "scenario_status"),
-            "scenario_status must not be replayed, got: {replay:?}"
-        );
+        let run_events: Vec<_> = replay
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event.event_type.as_str(),
+                    "scenario_status" | "conformance_test_result"
+                )
+            })
+            .collect();
+        assert_eq!(run_events.len(), 3);
+        assert_eq!(run_events[0].message["status"], "starting");
+        assert_eq!(run_events[0].message["scenario_id"], "modify_points");
+        assert_eq!(run_events[1].message["test"], "MON_001");
+        assert_eq!(run_events[2].message["status"], "complete");
     }
 
     #[tokio::test]
@@ -2187,6 +2233,7 @@ mod tests {
             profile_path: profile_path.clone(),
             current_statuses: current_statuses.clone(),
             log_buffer: Arc::new(StdRwLock::new(VecDeque::new())),
+            run_history: Arc::default(),
         };
         service.jobs.lock().await.insert(job_id.clone(), state);
 

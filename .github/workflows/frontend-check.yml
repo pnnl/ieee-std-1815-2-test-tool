@@ -42,3 +42,6 @@ jobs:
 
     - name: Type check
       run: npm run type-check
+
+    - name: Run Vitest
+      run: npm run test:run -- --maxWorkers=2

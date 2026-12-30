@@ -417,6 +417,11 @@ button.iconButton > span.iconContainer {
   overflow-wrap: anywhere;
 }
 
+.logAnnotation {
+  color: #a8b3c2;
+  font-style: italic;
+}
+
 .logControls {
   display: flex;
   flex-wrap: wrap;

@@ -6,6 +6,8 @@
 //! - Conformance events are parsed from stdout (`MESA_CONFORMANCE_EVENT:{json}`)
 //! - Events are forwarded through broadcast channels to SSE clients
 
+use super::job_service::{RunHistory, emit_run_event};
+
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -211,6 +213,7 @@ fn spawn_binary(
     cancel_token: CancellationToken,
     forward_logs: bool,
     expected_outcomes: Arc<HashMap<(String, TestName), bool>>,
+    run_history: RunHistory,
 ) -> Result<(Child, JoinHandle<()>, JoinHandle<()>), String> {
     let mut child = cmd
         .stdout(Stdio::piped())
@@ -236,6 +239,7 @@ fn spawn_binary(
         false,
         forward_logs,
         expected_outcomes.clone(),
+        run_history.clone(),
     ));
 
     let stderr_handle = tokio::spawn(stream_output(
@@ -248,6 +252,7 @@ fn spawn_binary(
         true,
         forward_logs,
         expected_outcomes,
+        run_history,
     ));
 
     Ok((child, stdout_handle, stderr_handle))
@@ -259,7 +264,8 @@ fn spawn_binary(
 ///
 /// `reference-outstation` is TCP-only and its CLI accepts `--local`,
 /// `--profile`, and `--log-level`.
-pub fn spawn_outstation(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_outstation(
     job_id: &str,
     local_addr: &str,
     profile_path: &str,
@@ -267,6 +273,7 @@ pub fn spawn_outstation(
     cancel_token: CancellationToken,
     forward_logs: bool,
     expected_outcomes: Arc<HashMap<(String, TestName), bool>>,
+    run_history: RunHistory,
 ) -> Result<(Child, JoinHandle<()>, JoinHandle<()>), String> {
     let binary = find_binary("reference-outstation", "REFERENCE_OUTSTATION_BIN");
     info!("Spawning outstation binary: {binary} --local {local_addr} --profile {profile_path}");
@@ -289,6 +296,7 @@ pub fn spawn_outstation(
         cancel_token,
         forward_logs,
         expected_outcomes,
+        run_history,
     )
 }
 
@@ -297,7 +305,7 @@ pub fn spawn_outstation(
 /// Returns the child process handle and task handles for stdout/stderr streaming.
 /// The caller can write to `child.stdin` to send commands.
 #[allow(clippy::too_many_arguments)]
-pub fn spawn_control_station(
+pub(crate) fn spawn_control_station(
     job_id: &str,
     outstation_ip: &str,
     outstation_port: u16,
@@ -306,6 +314,7 @@ pub fn spawn_control_station(
     cancel_token: CancellationToken,
     forward_logs: bool,
     expected_outcomes: Arc<HashMap<(String, TestName), bool>>,
+    run_history: RunHistory,
 ) -> Result<(Child, JoinHandle<()>, JoinHandle<()>), String> {
     let binary = find_binary("reference-control-station", "REFERENCE_CONTROL_STATION_BIN");
 
@@ -342,6 +351,7 @@ pub fn spawn_control_station(
         cancel_token,
         forward_logs,
         expected_outcomes,
+        run_history,
     )
 }
 
@@ -469,6 +479,91 @@ pub async fn terminate_child(child: &mut Child, timeout: Duration) {
     }
 }
 
+use common::collapsible_log::CollapsibleLog;
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TracingJsonLine {
+    level: String,
+    timestamp: Option<String>,
+    thread_name: Option<String>,
+    thread_id: Option<String>,
+    fields: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Parsed representation of a single JSON tracing event emitted by a station binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedTracingLog {
+    /// Tracing level string (`"ERROR"`, `"WARN"`, `"INFO"`, `"DEBUG"`, or `"TRACE"`).
+    level: String,
+    /// Human-readable full line (`<timestamp> <level> <thread> <message>`) for
+    /// server console output and the frontend's "Show full diagnostics" view.
+    diagnostic_line: String,
+    /// Clean message text (primary `message` plus any extra non-collapse fields)
+    /// used as `summary_message` in the frontend Run Summary.
+    message: String,
+    /// Optional per-point collapsing metadata extracted from `collapse_*` fields.
+    collapse: Option<CollapsibleLog>,
+    /// True when the event carries an `event_json` field from `ConformanceTrackingLayer`
+    /// (already forwarded via stdout and suppressed from log output).
+    is_conformance_internal: bool,
+}
+
+/// Parse a `tracing_subscriber::fmt::layer().json()` line into structured fields.
+fn parse_tracing_json(line: &str) -> Option<ParsedTracingLog> {
+    if !line.starts_with('{') {
+        return None;
+    }
+    let parsed: TracingJsonLine = serde_json::from_str(line).ok()?;
+    if !matches!(
+        parsed.level.as_str(),
+        "ERROR" | "WARN" | "INFO" | "DEBUG" | "TRACE"
+    ) {
+        return None;
+    }
+    let is_conformance_internal = parsed.fields.contains_key("event_json");
+    let collapse = CollapsibleLog::from_tracing_fields(&parsed.fields);
+    let extra_fields: Vec<String> = parsed
+        .fields
+        .iter()
+        .filter(|(k, _)| k.as_str() != "message" && !CollapsibleLog::is_metadata_field(k))
+        .map(|(k, v)| match v.as_str() {
+            Some(s) => format!("{k}={s}"),
+            None => format!("{k}={v}"),
+        })
+        .collect();
+    let base_message = parsed
+        .fields
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let message = match (base_message.is_empty(), extra_fields.is_empty()) {
+        (false, true) => base_message.to_string(),
+        (true, false) => extra_fields.join(" "),
+        (false, false) => format!("{base_message} {}", extra_fields.join(" ")),
+        (true, true) => String::new(),
+    };
+    let diagnostic_line = [
+        parsed.timestamp.as_deref(),
+        Some(parsed.level.as_str()),
+        parsed.thread_name.as_deref(),
+        parsed.thread_id.as_deref(),
+        (!message.is_empty()).then_some(message.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" ");
+
+    Some(ParsedTracingLog {
+        level: parsed.level,
+        diagnostic_line,
+        message,
+        collapse,
+        is_conformance_internal,
+    })
+}
+
 /// Route subprocess output through tracing. The web server can then apply a
 /// separate filter to each log output.
 fn subprocess_log_level(output_line: &str) -> Option<&str> {
@@ -478,7 +573,12 @@ fn subprocess_log_level(output_line: &str) -> Option<&str> {
         .find(|prefix_field| matches!(*prefix_field, "ERROR" | "WARN" | "INFO" | "DEBUG" | "TRACE"))
 }
 
-fn log_subprocess_output(source: &str, stream_name: &str, output_line: &str) {
+fn log_subprocess_output_with_level(
+    source: &str,
+    stream_name: &str,
+    level: Option<&str>,
+    output_line: &str,
+) {
     let log_message = format_args!("[{source} {stream_name}] {output_line}");
     // These machine-readable results can contain thousands of point checks.
     // Keep the raw payload in the debug log, not on the console.
@@ -487,7 +587,7 @@ fn log_subprocess_output(source: &str, stream_name: &str, output_line: &str) {
         return;
     }
 
-    match subprocess_log_level(output_line) {
+    match level {
         Some("ERROR") => error!("{log_message}"),
         Some("WARN") => warn!("{log_message}"),
         Some("DEBUG") => debug!("{log_message}"),
@@ -496,6 +596,15 @@ fn log_subprocess_output(source: &str, stream_name: &str, output_line: &str) {
         _ if stream_name == "stderr" => error!("{log_message}"),
         _ => info!("{log_message}"),
     }
+}
+
+fn log_subprocess_output(source: &str, stream_name: &str, output_line: &str) {
+    log_subprocess_output_with_level(
+        source,
+        stream_name,
+        subprocess_log_level(output_line),
+        output_line,
+    );
 }
 
 /// Stream lines from a reader, parse conformance events, and forward to the broadcast channel.
@@ -510,6 +619,7 @@ async fn stream_output<R: tokio::io::AsyncRead + Unpin>(
     skip_conformance: bool,
     forward_logs: bool,
     expected_outcomes: Arc<HashMap<(String, TestName), bool>>,
+    run_history: RunHistory,
 ) {
     info!(
         job_id = %job_id,
@@ -539,6 +649,38 @@ async fn stream_output<R: tokio::io::AsyncRead + Unpin>(
                         line_count += 1;
                         let clean = strip_ansi(&line);
                         if clean.is_empty() {
+                            continue;
+                        }
+
+                        if let Some(parsed) = parse_tracing_json(&clean) {
+                            if parsed.is_conformance_internal {
+                                continue;
+                            }
+                            log_subprocess_output_with_level(
+                                &source,
+                                &label,
+                                Some(parsed.level.as_str()),
+                                &parsed.diagnostic_line,
+                            );
+                            if !forward_logs || parsed.level == "DEBUG" {
+                                continue;
+                            }
+                            let mut payload = serde_json::json!({
+                                "message": format!("[{label}] {}", parsed.diagnostic_line),
+                                "level": parsed.level,
+                                "summary_message": parsed.message,
+                            });
+                            if let Some(collapse) = parsed.collapse {
+                                payload["collapse"] =
+                                    serde_json::to_value(collapse).unwrap_or_default();
+                            }
+                            let event = super::job_service::make_event(
+                                "log",
+                                &source,
+                                &job_id,
+                                payload,
+                            );
+                            let _ = event_tx.send(event);
                             continue;
                         }
 
@@ -583,7 +725,7 @@ async fn stream_output<R: tokio::io::AsyncRead + Unpin>(
                                     "stream_output: found MESA_CONFORMANCE_EVENT, parsing JSON"
                                 );
 
-                                handle_conformance_event(json_str, &job_id, &source, &event_tx, &expected_outcomes);
+                                handle_conformance_event(json_str, &job_id, &source, &event_tx, &expected_outcomes, &run_history);
                                 continue;
                             }
                         }
@@ -637,6 +779,7 @@ fn handle_conformance_event(
     source: &str,
     event_tx: &broadcast::Sender<JobEvent>,
     expected_outcomes: &HashMap<(String, TestName), bool>,
+    run_history: &RunHistory,
 ) {
     // Parse and forward as conformance_test_result event.
     match serde_json::from_str::<serde_json::Value>(json_str) {
@@ -656,7 +799,7 @@ fn handle_conformance_event(
             let log_msg = format_conformance_log(&parsed, should_pass);
             let event =
                 super::job_service::make_event("conformance_test_result", source, job_id, parsed);
-            let send_result = event_tx.send(event);
+            let send_result = emit_run_event(run_history, event_tx, event);
             debug!(
                 job_id = %job_id,
                 source = %source,
@@ -667,7 +810,7 @@ fn handle_conformance_event(
                 "log",
                 "test_runner",
                 job_id,
-                serde_json::json!({"message": log_msg}),
+                serde_json::json!({"message": log_msg, "diagnostic": true}),
             );
             let _ = event_tx.send(log_event);
         }
@@ -1015,6 +1158,7 @@ mod tests {
             false,
             true,
             expected_outcomes,
+            RunHistory::default(),
         ));
 
         // Wait for task to finish (input is finite)
@@ -1081,6 +1225,7 @@ mod tests {
             true, // skip conformance
             true,
             Arc::new(HashMap::new()),
+            RunHistory::default(),
         ));
 
         handle.await.unwrap();
@@ -1117,6 +1262,7 @@ mod tests {
             true,
             true,
             Arc::new(HashMap::new()),
+            RunHistory::default(),
         ));
 
         handle.await.unwrap();
@@ -1152,6 +1298,7 @@ mod tests {
             true,
             true,
             Arc::new(HashMap::new()),
+            RunHistory::default(),
         ));
 
         handle.await.unwrap();
@@ -1189,6 +1336,7 @@ mod tests {
             true,
             true,
             Arc::new(HashMap::new()),
+            RunHistory::default(),
         ));
 
         // Cancel after a short delay
@@ -1221,6 +1369,7 @@ mod tests {
             false,
             true,
             Arc::new(HashMap::new()),
+            RunHistory::default(),
         ));
 
         handle.await.unwrap();
@@ -1257,6 +1406,7 @@ mod tests {
             false,
             true,
             Arc::new(HashMap::new()),
+            RunHistory::default(),
         ));
 
         handle.await.unwrap();
@@ -1270,6 +1420,68 @@ mod tests {
                 .unwrap()
                 .contains("real log line")
         );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn test_stream_output_forwards_structured_json_tracing_logs() {
+        let input = concat!(
+            r#"{"timestamp":"2026-12-29T23:19:20.146Z","level":"ERROR","fields":{"message":"Control loop: AO32 write of value -1 failed: OutOfRange","collapse_key":"ao_write_failed:OutOfRange","collapse_message":"Control loop: AO writes failed: OutOfRange","collapse_example":"AO32"},"threadName":"tokio-rt-worker","threadId":"ThreadId(10)"}"#,
+            "\n",
+            r#"{"timestamp":"2026-12-29T23:19:20.147Z","level":"DEBUG","fields":{"event_json":"{\"pass\":true}"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-12-29T23:19:20.148Z","level":"DEBUG","fields":{"message":"verbose debug"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-12-29T23:19:20.149Z","level":"WARN","fields":{"message":"Simple warning","reason":"timeout"}}"#,
+            "\n",
+        );
+        let cursor = std::io::Cursor::new(input.as_bytes().to_vec());
+
+        let (tx, mut rx) = broadcast::channel::<JobEvent>(16);
+        let cancel = CancellationToken::new();
+
+        let handle = tokio::spawn(stream_output(
+            "job-1".to_string(),
+            "control_station".to_string(),
+            "stderr".to_string(),
+            cursor,
+            tx,
+            cancel,
+            false,
+            true,
+            Arc::new(HashMap::new()),
+            RunHistory::default(),
+        ));
+
+        handle.await.unwrap();
+
+        let first = rx.try_recv().expect("Should have first structured log");
+        assert_eq!(first.message["level"], "ERROR");
+        assert_eq!(
+            first.message["summary_message"],
+            "Control loop: AO32 write of value -1 failed: OutOfRange"
+        );
+        assert_eq!(
+            first.message["message"],
+            "[stderr] 2026-12-29T23:19:20.146Z ERROR tokio-rt-worker ThreadId(10) Control loop: AO32 write of value -1 failed: OutOfRange"
+        );
+        assert_eq!(
+            first.message["collapse"],
+            serde_json::json!({
+                "key": "ao_write_failed:OutOfRange",
+                "message": "Control loop: AO writes failed: OutOfRange",
+                "example": "AO32",
+            })
+        );
+
+        let second = rx.try_recv().expect("Should have second structured log");
+        assert_eq!(second.message["level"], "WARN");
+        assert_eq!(
+            second.message["summary_message"],
+            "Simple warning reason=timeout"
+        );
+        assert!(second.message.get("collapse").is_none());
+
         assert!(rx.try_recv().is_err());
     }
 }

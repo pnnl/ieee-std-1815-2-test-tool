@@ -20,6 +20,7 @@ import TestRunnerTab from './TestRunnerTab'
 import PointResultsTable from './PointResultsTable'
 import * as downloadLogs from './downloadLogs'
 import * as exportBundle from './exportBundle'
+import { strFromU8, unzipSync } from 'fflate'
 import * as sonner from 'sonner'
 import type { PicsProfile } from '@/api/generated'
 import fullProfileJson from '../../../../data/profiles/full.json'
@@ -61,13 +62,17 @@ class MockEventSource {
     if (this.onopen) this.onopen(new Event('open'))
   }
 
-  simulateMessage(source: LogSource, message: string) {
+  simulateMessage(
+    source: LogSource,
+    message: string,
+    extra: Record<string, unknown> = {},
+  ) {
     if (this.onmessage) {
       this.onmessage({
         data: JSON.stringify({
           source,
           event_type: 'log',
-          message: { event_type: 'log', message },
+          message: { event_type: 'log', message, ...extra },
         }),
       })
     }
@@ -317,6 +322,7 @@ describe('handleDownload / handleCopyLogs empty-guard', () => {
 interface LogSpec {
   source: LogSource
   message: string
+  extra?: Record<string, unknown>
 }
 
 // Preferences variant with one enabled scenario, so handleStart passes the
@@ -371,7 +377,7 @@ async function renderWithLogs(entries: LogSpec[]): Promise<MockEventSource> {
   // Inject the caller-supplied log entries as SSE messages.
   for (const entry of entries) {
     await act(async () => {
-      es.simulateMessage(entry.source, entry.message)
+      es.simulateMessage(entry.source, entry.message, entry.extra)
     })
   }
 
@@ -381,6 +387,296 @@ async function renderWithLogs(entries: LogSpec[]): Promise<MockEventSource> {
 // ---------------------------------------------------------------------------
 // handleDownload filename stamp (zip format)
 // ---------------------------------------------------------------------------
+
+describe('scenario narrative', () => {
+  it('keeps a timeout distinct from completion in the live log', async () => {
+    vi.mocked(fetchScenarios).mockResolvedValueOnce([
+      {
+        id: 'sc-001',
+        name: 'Modify Points',
+        description: 'Update supported points.',
+        expected_tests: [
+          { test_id: 'MON_001', should_pass: false },
+          { test_id: 'ALARM_001', should_pass: true },
+        ],
+      },
+    ])
+    const stream = await renderWithLogs([])
+    const status = (status: string) =>
+      stream.onmessage?.({
+        data: JSON.stringify({
+          source: 'test_runner',
+          event_type: 'scenario_status',
+          message: {
+            event_type: 'scenario_status',
+            scenario_id: 'sc-001',
+            scenario_name: 'Modify Points',
+            status,
+          },
+        }),
+      })
+    act(() => {
+      status('starting')
+      stream.simulateConformanceResult('sc-001', 'MON_001', false)
+    })
+    expect(
+      screen.getByText('[Modify Points] 1/2 results received'),
+    ).toBeInTheDocument()
+    act(() => {
+      status('timeout')
+      status('complete')
+    })
+    expect(
+      screen.getByText(
+        '[Modify Points] Timed out — 1 matched expectations, 0 differed, 1 result missing.',
+      ),
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByText(/\[Modify Points\] Finished/),
+    ).not.toBeInTheDocument()
+  })
+
+  it('summarizes repeated warnings and keeps the original lines available', async () => {
+    const first =
+      '[stderr] 2026-12-11T22:49:19Z WARN tokio-rt-worker ThreadId(04) Selector outside profile'
+    const second = first.replace('19Z', '20Z').replace('(04)', '(11)')
+    const extra = { level: 'WARN', summary_message: 'Selector outside profile' }
+    const stream = await renderWithLogs([
+      { source: 'control_station', message: first, extra },
+      { source: 'control_station', message: second, extra },
+    ])
+    act(() =>
+      stream.onmessage?.({
+        data: JSON.stringify({
+          source: 'test_runner',
+          event_type: 'log',
+          message: {
+            event_type: 'log',
+            message: '[x] MON_001: PASS',
+            diagnostic: true,
+          },
+        }),
+      }),
+    )
+    expect(screen.getByText('Selector outside profile')).toHaveStyle({
+      color: '#ffc852',
+    })
+    expect(screen.getByText('[1 more repeat]')).toHaveAttribute(
+      'title',
+      'Added by the test runner',
+    )
+    expect(screen.queryByText('[x] MON_001: PASS')).not.toBeInTheDocument()
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Show full diagnostics' }),
+    )
+    expect(screen.getByText(first)).toBeInTheDocument()
+    expect(screen.getByText(second)).toBeInTheDocument()
+    expect(screen.getByText('[x] MON_001: PASS')).toBeInTheDocument()
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Hide full diagnostics' }),
+    )
+    expect(screen.getByText('[1 more repeat]')).toBeInTheDocument()
+    expect(screen.queryByText(second)).not.toBeInTheDocument()
+    expect(
+      screen.getByRole('button', { name: 'Show full diagnostics' }),
+    ).toBeInTheDocument()
+  })
+
+  it('summarizes known point warnings separately for setup and each scenario', async () => {
+    vi.mocked(fetchScenarios).mockResolvedValueOnce([
+      {
+        id: 'sc-001',
+        name: 'Modify Points',
+        description: 'Update points.',
+        expected_tests: [],
+      },
+    ])
+    const prefix =
+      '[stderr] 2026-12-11T22:49:19Z WARN main ThreadId(01) Profile conformance: unknown analog input index '
+    const aiExtra = (index: number) => ({
+      level: 'WARN',
+      summary_message: `Profile conformance: unknown analog input index ${index}`,
+      collapse: {
+        key: 'unknown_point:analog_input',
+        message: 'Profile conformance: unknown analog input indexes',
+        example: String(index),
+      },
+    })
+    const stream = await renderWithLogs([
+      {
+        source: 'control_station',
+        message: prefix + '122',
+        extra: aiExtra(122),
+      },
+    ])
+    act(() => {
+      stream.onmessage?.({
+        data: JSON.stringify({
+          source: 'test_runner',
+          event_type: 'scenario_status',
+          message: {
+            event_type: 'scenario_status',
+            scenario_id: 'sc-001',
+            status: 'starting',
+          },
+        }),
+      })
+      for (const index of [122, 123, 122, 124, 125, 126])
+        stream.simulateMessage(
+          'control_station',
+          prefix + index,
+          aiExtra(index),
+        )
+      stream.simulateMessage(
+        'control_station',
+        prefix.replace('analog input', 'analog output') + '122',
+        {
+          level: 'WARN',
+          summary_message:
+            'Profile conformance: unknown analog output index 122',
+          collapse: {
+            key: 'unknown_point:analog_output',
+            message: 'Profile conformance: unknown analog output indexes',
+            example: '122',
+          },
+        },
+      )
+    })
+    expect(
+      screen.getByText('Profile conformance: unknown analog input indexes'),
+    ).toHaveStyle({ color: '#ffc852' })
+    expect(
+      screen.getByText('[Examples: 122, 123, 124; 2 more distinct indexes]'),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText('Profile conformance: unknown analog input index 122'),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText('Profile conformance: unknown analog output index 122'),
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByText('Profile conformance: unknown analog input index 126'),
+    ).not.toBeInTheDocument()
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Show full diagnostics' }),
+    )
+    expect(screen.getByText(prefix + '126')).toBeInTheDocument()
+  })
+
+  it('downloads an explanation of a setup failure without test results', async () => {
+    vi.mocked(fetchScenarios).mockResolvedValueOnce([
+      {
+        id: 'sc-001',
+        name: 'Modify Points',
+        description: 'Update supported points.',
+        expected_tests: [],
+      },
+    ])
+    const download = vi
+      .spyOn(exportBundle, 'triggerBundleDownload')
+      .mockImplementation(() => {})
+    const stream = await renderWithLogs([
+      { source: 'test_runner', message: 'Timed out waiting for outstation' },
+    ])
+    act(() => stream.simulateStatus('error'))
+    fireEvent.click(screen.getByRole('button', { name: 'Clear Logs' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Download' }))
+    const report = exportBundle.buildReportMarkdown(download.mock.calls[0][0])
+    expect(report).toContain('Timed out waiting for outstation')
+    expect(report).toContain('[Modify Points] Did not run (run setup failed)')
+  })
+
+  it('exports the same outcome as the live log and separates diagnostics from the report', async () => {
+    vi.mocked(fetchScenarios).mockResolvedValueOnce([
+      {
+        id: 'sc-001',
+        name: 'Modify Points',
+        description: 'Update supported points.',
+        expected_tests: [{ test_id: 'MON_001', should_pass: true }],
+      },
+    ])
+    const download = vi
+      .spyOn(exportBundle, 'triggerBundleDownload')
+      .mockImplementation(() => {})
+    const diagnostic =
+      '[stderr] 2026-12-11T22:49:19Z INFO main ThreadId(01) Loading DER profile'
+    const stream = await renderWithLogs([
+      {
+        source: 'control_station',
+        message: diagnostic,
+        extra: { level: 'INFO', summary_message: 'Loading DER profile' },
+      },
+    ])
+    act(() => {
+      const status = (status: string) =>
+        stream.onmessage?.({
+          data: JSON.stringify({
+            source: 'test_runner',
+            event_type: 'scenario_status',
+            message: {
+              event_type: 'scenario_status',
+              scenario_id: 'sc-001',
+              status,
+            },
+          }),
+        })
+      status('starting')
+      stream.simulateConformanceResult('sc-001', 'MON_001', false)
+      status('complete')
+      stream.simulateStatus('finished')
+    })
+    const outcome =
+      '[Modify Points] Finished — 0 matched expectations, 1 differed.'
+    expect(screen.getByText(outcome)).toBeInTheDocument()
+    expect(
+      screen.getByText('[Modify Points] MON_001: expected PASS, got FAIL.'),
+    ).toBeInTheDocument()
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Show full diagnostics' }),
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Download' }))
+    const zip = unzipSync(exportBundle.buildZipBytes(download.mock.calls[0][0]))
+    const report = strFromU8(zip['report.md'])
+    expect(report).toContain(outcome)
+    expect(report).toContain(
+      '[Modify Points] Starting — Update supported points.',
+    )
+    expect(report).not.toContain('results received')
+    expect(report).not.toContain(diagnostic)
+    expect(strFromU8(zip['diagnostics.log'])).toContain(diagnostic)
+  })
+
+  it('explains what the scenario checks when it starts', async () => {
+    vi.mocked(fetchScenarios).mockResolvedValueOnce([
+      {
+        id: 'sc-001',
+        name: 'Modify Points',
+        description: 'Update supported points within their allowed ranges.',
+        expected_tests: [],
+      },
+    ])
+    const stream = await renderWithLogs([])
+    act(() =>
+      stream.onmessage?.({
+        data: JSON.stringify({
+          source: 'test_runner',
+          event_type: 'scenario_status',
+          message: {
+            event_type: 'scenario_status',
+            scenario_id: 'sc-001',
+            scenario_name: 'Modify Points',
+            status: 'starting',
+          },
+        }),
+      }),
+    )
+    expect(
+      screen.getByText(
+        '[Modify Points] Starting — Update supported points within their allowed ranges.',
+      ),
+    ).toBeInTheDocument()
+  })
+})
 
 describe('handleDownload filename stamp', () => {
   it('zip filename contains no colons or dots in the stamp segment', () => {

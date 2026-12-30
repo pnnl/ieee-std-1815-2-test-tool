@@ -16,6 +16,7 @@
  *        profile.json   : parses, is non-empty
  *        report.md      : non-empty, contains the ## Summary heading and the
  *                         ## Console Log section header
+ *        diagnostics.log: non-empty full log
  *   5. Confirm the Download button is disabled before any run starts and
  *      enabled once results have arrived.
  *
@@ -77,11 +78,12 @@ const DOWNLOAD_BUTTON_LABEL = /Download/i
 // Playwright download event collection timeout: longer than the run itself.
 const DOWNLOAD_TIMEOUT_MS = 120_000
 
-// The three entries the zip must contain, no more, no less.
+// The four entries the zip must contain, no more, no less.
 const EXPECTED_ZIP_ENTRIES = [
   'results.json',
   'profile.json',
   'report.md',
+  'diagnostics.log',
 ] as const
 
 // Valid outcome strings per testOutcome.ts.
@@ -175,7 +177,7 @@ test.describe('Test Runner: download bundle golden path', () => {
     // condition from fflate's package.json exports map.
     const unzipped = unzipSync(new Uint8Array(zipBytes))
 
-    // Confirm the archive contains EXACTLY the three expected entries.
+    // Confirm the archive contains EXACTLY the four expected entries.
     const actualEntries = Object.keys(unzipped).sort()
     const expectedSorted = [...EXPECTED_ZIP_ENTRIES].sort()
     expect(actualEntries).toEqual(expectedSorted)
@@ -305,6 +307,15 @@ test.describe('Test Runner: download bundle golden path', () => {
 
     // Summary table must contain the word "Total" (from the Markdown table row).
     expect(reportMd).toContain('| Total |')
+
+    // Must reference the full diagnostic log file included in the bundle.
+    expect(reportMd).toContain('`diagnostics.log`')
+
+    // ---------------------------------------------------------------------------
+    // diagnostics.log assertions
+    // ---------------------------------------------------------------------------
+    const diagnosticsLog = strFromU8(unzipped['diagnostics.log'])
+    expect(diagnosticsLog.trim().length).toBeGreaterThan(0)
 
     // Clean up the temp directory.
     fs.rmSync(tmpDir, { recursive: true, force: true })

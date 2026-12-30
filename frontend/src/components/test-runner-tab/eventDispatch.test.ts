@@ -3,10 +3,12 @@ import {
   dispatchTestRunnerEvent,
   type EventDispatchCallbacks,
 } from './eventDispatch'
-import type { TestRunnerEvent } from './types'
+import { parseTestRunnerEvent, type TestRunnerEvent } from './types'
 
 type MockedCallbacks = {
-  [K in keyof EventDispatchCallbacks]: Mock<EventDispatchCallbacks[K]>
+  [K in keyof EventDispatchCallbacks]: Mock<
+    NonNullable<EventDispatchCallbacks[K]>
+  >
 }
 
 function makeCallbacks(): MockedCallbacks {
@@ -15,7 +17,6 @@ function makeCallbacks(): MockedCallbacks {
     setProcessStatus: vi.fn<EventDispatchCallbacks['setProcessStatus']>(),
     recordConformanceResult:
       vi.fn<EventDispatchCallbacks['recordConformanceResult']>(),
-    warnUnknown: vi.fn<EventDispatchCallbacks['warnUnknown']>(),
   }
 }
 
@@ -37,7 +38,6 @@ describe('dispatchTestRunnerEvent', () => {
 
     dispatchTestRunnerEvent(event, callbacks)
 
-    expect(callbacks.warnUnknown).not.toHaveBeenCalled()
     expect(callbacks.addLog).toHaveBeenCalledTimes(1)
     expect(callbacks.addLog).toHaveBeenCalledWith(
       'test_runner',
@@ -59,7 +59,6 @@ describe('dispatchTestRunnerEvent', () => {
 
     dispatchTestRunnerEvent(event, callbacks)
 
-    expect(callbacks.warnUnknown).not.toHaveBeenCalled()
     expect(callbacks.addLog).toHaveBeenCalledTimes(1)
     expect(callbacks.addLog).toHaveBeenCalledWith(
       'test_runner',
@@ -83,7 +82,6 @@ describe('dispatchTestRunnerEvent', () => {
 
     dispatchTestRunnerEvent(event, callbacks)
 
-    expect(callbacks.warnUnknown).not.toHaveBeenCalled()
     expect(callbacks.addLog).toHaveBeenCalledWith(
       'test_runner',
       '[Configuration] running: Scenario started',
@@ -105,7 +103,6 @@ describe('dispatchTestRunnerEvent', () => {
 
     dispatchTestRunnerEvent(event, callbacks)
 
-    expect(callbacks.warnUnknown).not.toHaveBeenCalled()
     expect(callbacks.addLog).toHaveBeenCalledWith(
       'test_runner',
       '[Configuration] passed',
@@ -114,16 +111,50 @@ describe('dispatchTestRunnerEvent', () => {
 
   it('routes log events to addLog with the event source', () => {
     const callbacks = makeCallbacks()
-    const event: TestRunnerEvent = {
+    const event = parseTestRunnerEvent({
       event_type: 'log',
       source: 'control_station',
       message: { event_type: 'log', message: 'hello' },
-    }
+    })
 
-    dispatchTestRunnerEvent(event, callbacks)
+    expect(event).not.toBeNull()
+    dispatchTestRunnerEvent(event!, callbacks)
 
     expect(callbacks.addLog).toHaveBeenCalledWith('control_station', 'hello')
-    expect(callbacks.warnUnknown).not.toHaveBeenCalled()
+  })
+
+  it('forwards structured log level, summary_message, and collapse metadata', () => {
+    const callbacks = makeCallbacks()
+    const collapse = {
+      key: 'ao_write_failed:OutOfRange',
+      message: 'Control loop: AO writes failed: OutOfRange',
+      example: 'AO32',
+    }
+    const event = parseTestRunnerEvent({
+      event_type: 'log',
+      source: 'control_station',
+      message: {
+        event_type: 'log',
+        message:
+          '[stderr] 2026-12-29T23:19:20Z ERROR Control loop: AO32 write failed',
+        level: 'ERROR',
+        summary_message: 'Control loop: AO32 write failed',
+        collapse,
+      },
+    })
+
+    expect(event).not.toBeNull()
+    dispatchTestRunnerEvent(event!, callbacks)
+
+    expect(callbacks.addLog).toHaveBeenCalledWith(
+      'control_station',
+      '[stderr] 2026-12-29T23:19:20Z ERROR Control loop: AO32 write failed',
+      {
+        level: 'ERROR',
+        summaryMessage: 'Control loop: AO32 write failed',
+        collapse,
+      },
+    )
   })
 
   it('routes status_update events to setProcessStatus', () => {
@@ -144,20 +175,15 @@ describe('dispatchTestRunnerEvent', () => {
       'control_station',
       'running',
     )
-    expect(callbacks.warnUnknown).not.toHaveBeenCalled()
   })
 
-  it('warns on truly unknown event types', () => {
-    const callbacks = makeCallbacks()
-    const event = {
+  it('returns null from parseTestRunnerEvent on unknown or malformed envelopes', () => {
+    const parsed = parseTestRunnerEvent({
       event_type: 'mystery_meat',
       source: 'test_runner',
       message: { event_type: 'mystery_meat' },
-    } as unknown as TestRunnerEvent
+    })
 
-    dispatchTestRunnerEvent(event, callbacks)
-
-    expect(callbacks.warnUnknown).toHaveBeenCalledTimes(1)
-    expect(callbacks.addLog).not.toHaveBeenCalled()
+    expect(parsed).toBeNull()
   })
 })

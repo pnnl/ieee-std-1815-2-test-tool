@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+pub mod collapsible_log;
 pub mod compatibility_matrix;
 pub mod conformance_testing;
 pub mod profile;
